@@ -49,7 +49,7 @@ const DIMENSIONS: &[&str] = &[
     "distinct_id",
 ];
 
-const NUMERIC: &[&str] = &["active_ms", "scroll_pct", "revenue", "click_x", "click_y", "lcp", "inp", "cls", "fcp", "ttfb"];
+const NUMERIC: &[&str] = &["active_ms", "scroll_pct", "revenue", "click_x", "click_y", "view_w", "view_h", "lcp", "inp", "cls", "fcp", "ttfb"];
 
 #[derive(Debug)]
 pub struct Bad(pub String);
@@ -378,6 +378,50 @@ fn intent_sql(app: &App, req: &ScopeReq) -> Result<(String, Vec<(String, String)
     Ok((sql, params.0))
 }
 
+#[derive(Deserialize)]
+pub struct HeatmapReq {
+    #[serde(flatten)]
+    scope: Scope,
+    /// The page, or the screen of an app, to draw.
+    path: String,
+    /// Cells per side. 100 means positions are rounded to 1% of the surface.
+    #[serde(default = "hundred")]
+    grid: u32,
+}
+
+fn hundred() -> u32 {
+    100
+}
+
+/// Where people click on one page or screen. Positions are fractions of
+/// the surface (0 to 1 on each axis), so clicks from devices of different
+/// sizes fall on the same spot of one picture.
+fn heatmap_sql(app: &App, req: &HeatmapReq) -> Result<[(String, Vec<(String, String)>); 2], Bad> {
+    let grid = req.grid.clamp(10, 400);
+    let mut out = Vec::new();
+    for points in [true, false] {
+        let mut params = Params::default();
+        let built = scope_sql(app, &req.scope, &mut params)?;
+        let path = params.bind("String", req.path.as_str());
+        let from = format!(
+            "FROM {}.events WHERE {} AND path = {path} AND view_w > 0 AND view_h > 0 AND click_x <= view_w AND click_y <= view_h",
+            app.ch.db, built.conditions
+        );
+        let sql = if points {
+            format!(
+                "SELECT round(click_x / view_w * {grid}) / {grid} AS x, round(click_y / view_h * {grid}) / {grid} AS y, count() AS n \
+                 {from} GROUP BY x, y ORDER BY n DESC LIMIT 5000"
+            )
+        } else {
+            format!("SELECT count() AS clicks, uniq(visit_id) AS visits, topK(3)(concat(toString(view_w), 'x', toString(view_h))) AS sizes {from}")
+        };
+        out.push((sql, params.0));
+    }
+    let second = out.pop().expect("two queries");
+    let first = out.pop().expect("two queries");
+    Ok([first, second])
+}
+
 // ───────────────────────────── handlers ─────────────────────────────
 
 fn authorised(app: &App, headers: &HeaderMap) -> bool {
@@ -513,5 +557,27 @@ pub async fn intent(State(app): State<Arc<App>>, headers: HeaderMap, Json(req): 
     match run(&app, sql, params).await {
         Ok(reply) => Json(shape(reply)).into_response(),
         Err(r) => r,
+    }
+}
+
+pub async fn heatmap(State(app): State<Arc<App>>, headers: HeaderMap, Json(req): Json<HeatmapReq>) -> Response {
+    if !authorised(&app, &headers) {
+        return deny();
+    }
+    let [(p_sql, p_params), (s_sql, s_params)] = match heatmap_sql(&app, &req) {
+        Ok(v) => v,
+        Err(e) => return invalid(e),
+    };
+    let (points, summary) = tokio::join!(run(&app, p_sql, p_params), run(&app, s_sql, s_params));
+    match (points, summary) {
+        (Ok(p), Ok(s)) => Json(json!({
+            "path": req.path,
+            "points": p["data"],
+            "clicks": s["data"][0]["clicks"],
+            "visits": s["data"][0]["visits"],
+            "sizes": s["data"][0]["sizes"],
+        }))
+        .into_response(),
+        (Err(r), _) | (_, Err(r)) => r,
     }
 }

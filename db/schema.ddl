@@ -60,6 +60,11 @@ CREATE TABLE IF NOT EXISTS {db}.events
     el_href         String,
     click_x         Int32,
     click_y         Int32,
+    -- Size of the surface the click coordinates refer to: the page on the
+    -- web, the screen in an app. With it, clicks from devices of different
+    -- sizes can be laid over one picture.
+    view_w          Int32,
+    view_h          Int32,
     -- Engagement: time with the tab visible and focused, deepest scroll
     active_ms       UInt32,
     scroll_pct      UInt8,
@@ -82,6 +87,14 @@ PARTITION BY toYYYYMM(ts)
 ORDER BY (website_id, toDate(ts), kind, visitor_id, ts)
 -- Remembers the last batches so a retried insert is not stored twice.
 SETTINGS index_granularity = 8192, non_replicated_deduplication_window = 1000
+;;
+
+-- Columns added after the first release. Each statement is a no-op when the
+-- column is already there.
+ALTER TABLE {db}.events ADD COLUMN IF NOT EXISTS view_w Int32 AFTER click_y
+;;
+
+ALTER TABLE {db}.events ADD COLUMN IF NOT EXISTS view_h Int32 AFTER view_w
 ;;
 
 -- Everything that was rejected, with the stage and the reason. Nothing is

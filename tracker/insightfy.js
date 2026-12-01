@@ -135,7 +135,10 @@
       selector: selectorOf(el),
       href: el.href && typeof el.href === 'string' ? el.href.slice(0, 500) : '',
       x: Math.round(e.pageX),
-      y: Math.round(e.pageY)
+      y: Math.round(e.pageY),
+      // The page these coordinates belong to, so a heatmap can scale them.
+      w: d.documentElement.scrollWidth,
+      h: Math.max(d.documentElement.scrollHeight, d.body ? d.body.scrollHeight : 0)
     };
   }
 

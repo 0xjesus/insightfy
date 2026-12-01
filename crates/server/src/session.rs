@@ -59,6 +59,18 @@ impl Sessions {
         uuid_from(&h.finalize())
     }
 
+    /// A visitor known by an id the client generated and keeps (an app
+    /// installation). An address would be the wrong key there: a phone
+    /// changes network all day and shares its carrier's address with others.
+    pub fn visitor_from_id(&self, website: &Uuid, anonymous_id: &str) -> Uuid {
+        let mut h = Sha256::new();
+        h.update(&self.secret);
+        h.update(website.as_bytes());
+        h.update(b"anonymous-id");
+        h.update(anonymous_id.as_bytes());
+        uuid_from(&h.finalize())
+    }
+
     fn derived_visit(&self, visitor: &Uuid, bucket: i64) -> Uuid {
         let mut h = Sha256::new();
         h.update(&self.secret);
@@ -122,6 +134,17 @@ mod tests {
         assert_ne!(a, s.visitor(&Uuid::from_u128(1), "203.0.113.7", "UA", T0));
         // A different month gives a different, unlinkable id.
         assert_ne!(a, s.visitor(&SITE, "203.0.113.7", "UA", T0 + 40 * 86_400_000));
+    }
+
+    #[test]
+    fn an_installation_id_identifies_the_visitor_whatever_the_network() {
+        let s = sessions();
+        let a = s.visitor_from_id(&SITE, "f3a9c2d4e5b60718");
+        assert_eq!(a, s.visitor_from_id(&SITE, "f3a9c2d4e5b60718"));
+        assert_ne!(a, s.visitor_from_id(&SITE, "f3a9c2d4e5b60719"));
+        assert_ne!(a, s.visitor_from_id(&Uuid::from_u128(1), "f3a9c2d4e5b60718"));
+        // It does not collide with the address-based id of anyone.
+        assert_ne!(a, s.visitor(&SITE, "f3a9c2d4e5b60718", "", T0));
     }
 
     #[test]

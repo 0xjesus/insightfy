@@ -6,14 +6,14 @@ Insightfy is a self-hosted web and product analytics backend: one Rust binary th
 
 | Area | Behavior |
 |---|---|
-| Collection | `POST /api/send` (one event per request, `{type, payload}` envelope) and `POST /v1/events` (native, batched). Events are queued in memory and written to ClickHouse in batches. |
-| Visitors | No cookies and no local storage. A visitor is a keyed SHA-256 of site, address, user agent and month. The address is not stored. A visit ends after 30 minutes without events. |
+| Collection | `POST /api/send` (one event per request, `{type, payload}` envelope), `POST /api/batch` (an array of those, up to 500) and `POST /v1/events` (native, batched). Events are queued in memory and written to ClickHouse in batches. |
+| Visitors | No cookies and no local storage. A visitor is a keyed SHA-256 of site, address, user agent and month. The address is not stored. A visit ends after 30 minutes without events. A client that keeps its own id (an app installation) sends it as `anonymous_id`, and that id identifies the visitor instead. |
 | Captured by the tracker | Pageviews (including single-page navigation), every click with its element, active time and scroll depth per page, rage clicks, dead clicks, JavaScript errors, web vitals, custom events, identify. |
 | Bots and AI agents | Classified by user agent as `human`, `bot`, `ai_agent` or `automation`, stored with the rule that matched. They are kept and labelled by default; `drop_bots` discards them. |
 | Rejected events | Written to `failed_events` with the stage and the reason. One malformed event in a batch does not reject the others. |
 | ClickHouse outages | A batch that fails three retries is written to the spool directory and replayed every 15 seconds. Each batch carries a deduplication token, so a replay does not store rows twice. |
 | Backpressure | The queue between the handlers and the writer is bounded (`queue_capacity`). When it is full the endpoints answer `503` with `Retry-After`. A batch is admitted whole or not at all, so a `503` can be retried without storing events twice. |
-| Queries | `POST /v1/query` (metrics by dimensions, filters, time granularity) and four reports: overview, funnel, frustration, intent. Values from the caller travel to ClickHouse as bound parameters. |
+| Queries | `POST /v1/query` (metrics by dimensions, filters, time granularity) and five reports: overview, funnel, frustration, intent, heatmap. Values from the caller travel to ClickHouse as bound parameters. |
 | Operations | `GET /health`, `GET /metrics` (Prometheus text format), graceful shutdown that flushes the queue. |
 
 ## Quick start
@@ -76,6 +76,15 @@ curl -X POST https://your-insightfy-host/v1/events \
 
 When `props` has a numeric `revenue` and a `currency`, the event is also stored in the `revenue` and `currency` columns.
 
+## Sending events from an app
+
+An app posts to `/api/batch` or `/v1/events` like any other client. Two things differ from a browser:
+
+- **Identity.** A phone changes network during the day and shares its carrier's address with other phones, so address and user agent do not identify it. Generate a random id on first launch, keep it on the device and send it with every event: `anonymous_id` at the top of a `/v1/events` batch, or `anonymousId` in the payload of `/api/send` and `/api/batch`. It must be 8 to 64 letters, digits, `-` or `_`.
+- **Where a tap landed.** Send the tap's position and the size of the screen. In `/v1/events` they are `el.x`, `el.y`, `el.w`, `el.h`. In the `{type, payload}` envelope, an event whose `data` has numeric `x`, `y`, `w` and `h` is stored with them as its position. The heatmap report reads these.
+
+Screens are sent as pageviews with the screen name as path (`/closet`), which makes funnels and heatmaps work per screen.
+
 ## Query API
 
 Every read endpoint needs `Authorization: Bearer <api key>`. All of them take the same scope:
@@ -118,6 +127,7 @@ Granularity: `hour`, `day`, `week` (starting Monday), `month`. `limit` defaults 
 | `POST /v1/reports/funnel` | `steps`: 2 to 12 of `{kind, name, path}`; `window_seconds` (default 86400) | Visitors that reached each step, share of the first step, drop from the previous one. |
 | `POST /v1/reports/frustration` | none | The 50 elements with most rage and dead clicks, and how many visits were frustrated. A visit is frustrated when rage clicks × 2 + errors × 2 + dead clicks reaches 3. |
 | `POST /v1/reports/intent` | none | Visits by intent. Low: under 5 seconds or no interaction. High: 2 or more interactions and either a custom event or 3 pageviews. Medium: the rest. |
+| `POST /v1/reports/heatmap` | `path`: the page or screen; `grid` (default 100, cells per side) | Up to 5,000 points `{x, y, n}` where `x` and `y` are fractions of the page or screen (0 to 1) and `n` the clicks there, plus total clicks, visits and the three most common sizes. Use `filters` to keep one kind of event, for example `{"field": "name", "value": "tap"}`. |
 
 ## Configuration
 
@@ -156,7 +166,7 @@ Granularity: `hour`, `day`, `week` (starting Monday), `month`. `limit` defaults 
 
 - Country, region and city come only from proxy headers (`CF-IPCountry`, `X-Vercel-IP-Country` and similar). There is no built-in GeoIP database lookup.
 - Visit state lives in the memory of the process. Two instances behind a load balancer would each keep their own, and a restart starts new visits.
-- There is no session recording and no heatmap rendering. Click coordinates are stored (`click_x`, `click_y`).
+- There is no session recording. The heatmap report returns points; drawing them over a picture of the page or screen is the client's job. In an app the points are relative to the screen, not to scrolled content.
 - The query API does not read `events_hourly` yet; every query scans `events`.
 - Websites and API keys are defined in the config file; changing them needs a restart.
 - No rate limiting per address.

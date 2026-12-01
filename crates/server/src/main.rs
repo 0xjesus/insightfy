@@ -157,6 +157,7 @@ async fn run() -> Result<(), String> {
     let cors = CorsLayer::new().allow_origin(Any).allow_methods([Method::POST, Method::OPTIONS]).allow_headers(Any);
     let collect = Router::new()
         .route("/api/send", post(ingest::send_single))
+        .route("/api/batch", post(ingest::send_many))
         .route("/v1/events", post(ingest::events_native))
         .layer(DefaultBodyLimit::max(512 * 1024))
         .layer(cors);
@@ -166,6 +167,7 @@ async fn run() -> Result<(), String> {
         .route("/v1/reports/funnel", post(query::funnel))
         .route("/v1/reports/frustration", post(query::frustration))
         .route("/v1/reports/intent", post(query::intent))
+        .route("/v1/reports/heatmap", post(query::heatmap))
         .layer(DefaultBodyLimit::max(64 * 1024));
     let router = Router::new()
         .merge(collect)

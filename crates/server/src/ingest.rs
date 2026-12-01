@@ -50,6 +50,7 @@ pub const KINDS: &[&str] = &[
 ];
 
 const MAX_BATCH: usize = 200;
+const MAX_SINGLE_BATCH: usize = 500;
 const MAX_PROPS: usize = 200;
 const MAX_PROP_DEPTH: usize = 8;
 const MAX_PROP_VALUE: usize = 500;
@@ -69,6 +70,9 @@ pub struct El {
     pub href: String,
     pub x: i32,
     pub y: i32,
+    /// Size of the page (web) or screen (app) that `x` and `y` refer to.
+    pub w: i32,
+    pub h: i32,
 }
 
 #[derive(Default, Clone, Copy)]
@@ -93,6 +97,8 @@ pub struct Input {
     pub screen: String,
     pub language: String,
     pub distinct_id: String,
+    /// An id the client generated and keeps, e.g. per app installation.
+    pub anonymous_id: String,
     pub ts_ms: Option<i64>,
     pub props: Option<Map<String, Value>>,
     pub el: El,
@@ -259,6 +265,10 @@ struct EventRow<'a> {
     click_x: i32,
     #[serde(skip_serializing_if = "zero_i32")]
     click_y: i32,
+    #[serde(skip_serializing_if = "zero_i32")]
+    view_w: i32,
+    #[serde(skip_serializing_if = "zero_i32")]
+    view_h: i32,
     #[serde(skip_serializing_if = "zero_u32")]
     active_ms: u32,
     #[serde(skip_serializing_if = "zero_u8")]
@@ -486,7 +496,27 @@ pub fn process(app: &App, ctx: &Ctx, inp: Input, slot: &mut Slot) -> Result<Outc
 
     // 5. Visitor and visit.
     let distinct_id = clip(inp.distinct_id.trim(), 100);
-    let visitor = app.sessions.visitor(&website, ip, user_agent, ts_ms);
+    let anonymous_id = inp.anonymous_id.trim();
+    let visitor = if anonymous_id.is_empty() {
+        app.sessions.visitor(&website, ip, user_agent, ts_ms)
+    } else {
+        let valid = (8..=64).contains(&anonymous_id.len()) && anonymous_id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+        if !valid {
+            return Err(Reject::new("schema", "anonymous_id must be 8 to 64 letters, digits, - or _"));
+        }
+        app.sessions.visitor_from_id(&website, anonymous_id)
+    };
+    // Where it was clicked: from the element, or from numeric x, y, w, h
+    // properties, which is how an app reports a tap.
+    let point = if inp.el.w > 0 && inp.el.h > 0 {
+        (inp.el.x, inp.el.y, inp.el.w, inp.el.h)
+    } else {
+        let n = |k: &str| props.numbers.get(k).copied().filter(|v| v.is_finite() && *v >= 0.0 && *v <= 1e6).map(|v| v.round() as i32);
+        match (n("x"), n("y"), n("w"), n("h")) {
+            (Some(x), Some(y), Some(w), Some(h)) if w > 0 && h > 0 => (x, y, w, h),
+            _ => (inp.el.x, inp.el.y, 0, 0),
+        }
+    };
     let resolved = app.sessions.resolve(visitor, ts_ms, ctx.now_ms, distinct_id);
 
     // 6. Queue.
@@ -530,8 +560,10 @@ pub fn process(app: &App, ctx: &Ctx, inp: Input, slot: &mut Slot) -> Result<Outc
         el_text: clip(&inp.el.text, 200),
         el_selector: clip(&inp.el.selector, 500),
         el_href: clip(&inp.el.href, 1000),
-        click_x: inp.el.x,
-        click_y: inp.el.y,
+        click_x: point.0,
+        click_y: point.1,
+        view_w: point.2,
+        view_h: point.3,
         active_ms: inp.active_ms.min(DAY_MS as u32),
         scroll_pct: inp.scroll_pct.min(100),
         lcp: inp.vitals.lcp,
@@ -596,6 +628,8 @@ struct SendPayload {
     name: String,
     tag: String,
     id: String,
+    /// Kept by the client, e.g. per app installation. Sent as `anonymousId`.
+    anonymous_id: String,
     /// Unix seconds.
     timestamp: Option<f64>,
     data: Option<Map<String, Value>>,
@@ -628,6 +662,7 @@ fn single_to_input(body: SendBody) -> Result<Input, Reject> {
         url: p.url,
         tag: p.tag,
         distinct_id: p.id,
+        anonymous_id: p.anonymous_id,
         // Error payloads carry milliseconds, the rest seconds.
         ts_ms: p.timestamp.map(|t| if body.kind == "error" { t as i64 } else { (t * 1000.0) as i64 }),
         ip: p.ip,
@@ -699,13 +734,70 @@ pub async fn send_single(
             // ids are returned for whoever wants to correlate.
             Json(json!({"cache": visit, "sessionId": visitor, "visitId": visit})).into_response()
         }
-        Ok(Outcome::Skipped) => Json(json!({"beep": "boop"})).into_response(),
+        Ok(Outcome::Skipped) => Json(json!({"skipped": true})).into_response(),
         Ok(Outcome::Busy) => busy(),
         Err(reject) => {
             record_failure(&app, &ctx, &website, &reject, &body);
             rejected(&reject)
         }
     }
+}
+
+/// `POST /api/batch`: a JSON array of the same `{type, payload}` events
+/// `/api/send` takes one at a time. This is what an app that queues events
+/// while offline sends. Each event is checked on its own; the request is
+/// admitted whole or answered 503.
+pub async fn send_many(
+    State(app): State<Arc<App>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    Metrics::inc(&app.metrics.requests);
+    let ctx = Ctx::new(&app, "/api/batch", &headers, peer);
+    let items = match serde_json::from_slice::<Vec<Box<RawValue>>>(&body) {
+        Ok(items) if items.len() <= MAX_SINGLE_BATCH => items,
+        Ok(items) => {
+            let reject = Reject { stage: "schema", reason: format!("{} events in one request, the limit is {MAX_SINGLE_BATCH}", items.len()), status: StatusCode::PAYLOAD_TOO_LARGE };
+            record_failure(&app, &ctx, "", &reject, &body);
+            return rejected(&reject);
+        }
+        Err(e) => {
+            let reject = Reject::new("parse", e.to_string());
+            record_failure(&app, &ctx, "", &reject, &body);
+            return rejected(&reject);
+        }
+    };
+    let Some(permits) = app.writer.reserve(items.len() * 2) else {
+        Metrics::inc(&app.metrics.queue_full);
+        return busy();
+    };
+    let mut slot = Slot::Reserved(permits);
+    let mut processed = 0usize;
+    let mut cache: Option<Uuid> = None;
+    let mut errors: Vec<Value> = Vec::new();
+    for (index, raw) in items.iter().enumerate() {
+        let mut website = String::new();
+        let result = serde_json::from_str::<SendBody>(raw.get())
+            .map_err(|e| Reject::new("parse", e.to_string()))
+            .and_then(single_to_input)
+            .and_then(|input| {
+                website = input.website.clone();
+                process(&app, &ctx, input, &mut slot)
+            });
+        match result {
+            Ok(Outcome::Stored { visit, .. }) => {
+                processed += 1;
+                cache.get_or_insert(visit);
+            }
+            Ok(Outcome::Skipped) | Ok(Outcome::Busy) => processed += 1,
+            Err(reject) => {
+                record_failure(&app, &ctx, &website, &reject, raw.get().as_bytes());
+                errors.push(json!({"index": index, "stage": reject.stage, "reason": reject.reason}));
+            }
+        }
+    }
+    Json(json!({"size": items.len(), "processed": processed, "errors": errors.len(), "details": errors, "cache": cache})).into_response()
 }
 
 // ───────────────────────────── native endpoint ─────────────────────────────
@@ -722,6 +814,10 @@ struct Batch {
     /// The person, once known. Applies to every event of the batch.
     #[serde(default)]
     id: String,
+    /// An id the client generated and keeps (an app installation). When
+    /// present it identifies the visitor instead of address and browser.
+    #[serde(default)]
+    anonymous_id: String,
     /// The sender's clock when the batch left, in ms. With it the server
     /// places each event on its own clock, whatever the device's is set to.
     sent_at: Option<i64>,
@@ -827,6 +923,7 @@ pub async fn events_native(
                     screen: pick(ev.screen, &batch.screen),
                     language: pick(ev.language, &batch.language),
                     distinct_id: pick(ev.id, &batch.id),
+                    anonymous_id: batch.anonymous_id.clone(),
                     ts_ms: server_time(ev.ts, batch.sent_at, ctx.now_ms, ctx.authed),
                     props: ev.props,
                     el: ev.el.unwrap_or_default(),
