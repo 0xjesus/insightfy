@@ -39,6 +39,7 @@ const METRICS: &[(&str, &str)] = &[
     ("cls_p75", "round(quantileIf(0.75)(cls, cls IS NOT NULL), 4)"),
     ("fcp_p75", "round(quantileIf(0.75)(fcp, fcp IS NOT NULL), 1)"),
     ("ttfb_p75", "round(quantileIf(0.75)(ttfb, ttfb IS NOT NULL), 1)"),
+    ("vitals", "countIf(kind = 'vitals')"),
 ];
 
 const DIMENSIONS: &[&str] = &[
@@ -53,16 +54,19 @@ const DIMENSIONS: &[&str] = &[
 /// these, grouped and filtered only by the rollup's own columns, over whole
 /// hours, is read from `events_hourly` instead of scanning `events`.
 const ROLLUP_METRICS: &[(&str, &str)] = &[
-    ("events", "sum(events)"),
-    ("visitors", "uniqMerge(visitors)"),
-    ("visits", "uniqMerge(visits)"),
-    ("pageviews", "sumIf(events, kind = 'pageview')"),
-    ("custom_events", "sumIf(events, kind = 'custom')"),
-    ("clicks", "sumIf(events, kind = 'click')"),
-    ("rage_clicks", "sumIf(events, kind = 'rage_click')"),
-    ("dead_clicks", "sumIf(events, kind = 'dead_click')"),
-    ("errors", "sumIf(events, kind = 'error')"),
-    ("active_seconds", "round(sum(active_ms) / 1000, 1)"),
+    // The columns are read as `h.<column>`: a metric called `events` next to
+    // a bare `sum(events)` makes ClickHouse resolve the inner name to the
+    // alias, and it refuses the nested aggregate.
+    ("events", "sum(h.events)"),
+    ("visitors", "uniqMerge(h.visitors)"),
+    ("visits", "uniqMerge(h.visits)"),
+    ("pageviews", "sumIf(h.events, kind = 'pageview')"),
+    ("custom_events", "sumIf(h.events, kind = 'custom')"),
+    ("clicks", "sumIf(h.events, kind = 'click')"),
+    ("rage_clicks", "sumIf(h.events, kind = 'rage_click')"),
+    ("dead_clicks", "sumIf(h.events, kind = 'dead_click')"),
+    ("errors", "sumIf(h.events, kind = 'error')"),
+    ("active_seconds", "round(sum(h.active_ms) / 1000, 1)"),
 ];
 const ROLLUP_FIELDS: &[&str] = &["kind", "traffic_type", "hostname", "path"];
 
@@ -111,6 +115,16 @@ impl Params {
         let name = format!("p{}", self.0.len());
         self.0.push((name.clone(), value.into()));
         format!("{{{name}:{ty}}}")
+    }
+}
+
+/// Dimensions read off the clock in the caller's time zone: `weekday`
+/// (1 = Monday to 7 = Sunday) and `hour` (0 to 23). Group only, no filter.
+fn clock_part(field: &str) -> Option<&'static str> {
+    match field {
+        "weekday" => Some("toDayOfWeek"),
+        "hour" => Some("toHour"),
+        _ => None,
     }
 }
 
@@ -246,7 +260,7 @@ pub struct QueryReq {
 /// Returns the SQL, its parameters and whether it reads the hourly rollup.
 pub fn build_query(app: &App, req: &QueryReq) -> Result<(String, Vec<(String, String)>, bool), Bad> {
     let rollup = rollup_answers(req);
-    let (table, time, metric_exprs) = if rollup { ("events_hourly", "hour", ROLLUP_METRICS) } else { ("events", "ts", METRICS) };
+    let (table, time, metric_exprs) = if rollup { ("events_hourly AS h", "hour", ROLLUP_METRICS) } else { ("events", "ts", METRICS) };
     let mut params = Params::default();
     let built = scope_on(app, &req.scope, &mut params, time)?;
     if req.metrics.is_empty() {
@@ -271,7 +285,10 @@ pub fn build_query(app: &App, req: &QueryReq) -> Result<(String, Vec<(String, St
         names.push("t".into());
     }
     for (i, d) in req.dimensions.iter().enumerate() {
-        let (col, _) = column(d, &mut params)?;
+        let col = match clock_part(d) {
+            Some(part) => format!("{part}(toTimeZone({time}, {}))", built.tz),
+            None => column(d, &mut params)?.0,
+        };
         let alias = format!("d{i}");
         select.push(format!("{col} AS {alias}"));
         group.push(alias.clone());
@@ -660,6 +677,18 @@ mod tests {
     }
 
     #[test]
+    fn rollup_metrics_never_read_their_own_alias() {
+        // `sum(events) AS events` beside `sumIf(events, …)` was a nested
+        // aggregate for ClickHouse: every column is read through the table.
+        for (name, expr) in ROLLUP_METRICS {
+            for column in ["events", "visitors", "visits", "active_ms"] {
+                let bare = expr.replace(&format!("h.{column}"), "");
+                assert!(!bare.contains(&format!("({column}")), "{name}: `{expr}` reads `{column}` without the table");
+            }
+        }
+    }
+
+    #[test]
     fn the_rollup_answers_only_what_it_holds() {
         assert!(rollup_answers(&req(base())));
         let with = |k: &str, v: Value| {
@@ -709,11 +738,12 @@ pub async fn replays(State(app): State<Arc<App>>, headers: HeaderMap, Json(req):
     let db = &app.ch.db;
     let sql = format!(
         "SELECT toString(r.visit_id) AS visit, toString(r.started) AS started, r.seconds AS seconds, r.events AS events, r.bytes AS bytes, \
-         r.playable AS playable, r.pages AS pages, e.browser AS browser, e.os AS os, e.device AS device, e.country AS country, e.pageviews AS pageviews \
+         r.playable AS playable, r.pages AS pages, e.browser AS browser, e.os AS os, e.device AS device, e.country AS country, e.city AS city, \
+         e.pageviews AS pageviews \
          FROM (SELECT visit_id, min(ts_start) AS started, dateDiff('second', min(ts_start), max(ts_end)) AS seconds, sum(events) AS events, \
          sum(size) AS bytes, max(has_snapshot) AS playable, groupUniqArray(10)(path) AS pages FROM {db}.replay_chunks \
          WHERE website_id = {site} AND received_at >= {from} AND received_at < {to} GROUP BY visit_id) AS r \
-         LEFT JOIN (SELECT visit_id, any(browser) AS browser, any(os) AS os, any(device) AS device, any(country) AS country, \
+         LEFT JOIN (SELECT visit_id, any(browser) AS browser, any(os) AS os, any(device) AS device, any(country) AS country, anyIf(city, city != '') AS city, \
          countIf(kind = 'pageview') AS pageviews FROM {db}.events WHERE website_id = {site} AND ts >= {from} - INTERVAL 1 DAY AND ts < {to} + INTERVAL 1 DAY \
          GROUP BY visit_id) AS e ON e.visit_id = r.visit_id ORDER BY r.started DESC LIMIT {}",
         req.limit.unwrap_or(100).clamp(1, 1000)
@@ -773,4 +803,356 @@ pub async fn replay(State(app): State<Arc<App>>, headers: HeaderMap, Json(req): 
     }
     body.push_str("]}");
     ([(axum::http::header::CONTENT_TYPE, "application/json")], body).into_response()
+}
+
+// ─────────────────── retention, journeys, entry and exit ───────────────────
+
+/// One row per first day and day offset: how many of the visitors first
+/// seen on `first_day` were active `day` days later. Day 0 is everyone.
+fn retention_sql(app: &App, req: &ScopeReq) -> Result<(String, Vec<(String, String)>), Bad> {
+    let mut params = Params::default();
+    let built = scope_sql(app, &req.scope, &mut params)?;
+    let sql = format!(
+        "SELECT toString(first_day) AS date, dateDiff('day', first_day, d) AS day, count() AS returned FROM \
+         (SELECT visitor_id, groupUniqArray(toDate(toTimeZone(ts, {tz}))) AS days, arrayMin(days) AS first_day \
+         FROM {db}.events WHERE {cond} GROUP BY visitor_id) ARRAY JOIN days AS d \
+         GROUP BY first_day, day ORDER BY first_day, day",
+        tz = built.tz,
+        db = app.ch.db,
+        cond = built.conditions
+    );
+    Ok((sql, params.0))
+}
+
+/// Adds to each row the size of its group and the share that came back.
+fn retention_rows(data: &[Value]) -> Vec<Value> {
+    let size = |date: &str| data.iter().find(|r| r["date"] == date && r["day"].as_u64() == Some(0)).and_then(|r| r["returned"].as_u64()).unwrap_or(0);
+    data.iter()
+        .map(|r| {
+            let cohort = size(r["date"].as_str().unwrap_or(""));
+            let returned = r["returned"].as_u64().unwrap_or(0);
+            let pct = if cohort == 0 { 0.0 } else { (returned as f64 / cohort as f64 * 1000.0).round() / 10.0 };
+            json!({"date": r["date"], "day": r["day"], "visitors": cohort, "returned": returned, "percentage": pct})
+        })
+        .collect()
+}
+
+pub async fn retention(State(app): State<Arc<App>>, headers: HeaderMap, Json(req): Json<ScopeReq>) -> Response {
+    if !authorised(&app, &headers) {
+        return deny();
+    }
+    let (sql, params) = match retention_sql(&app, &req) {
+        Ok(v) => v,
+        Err(e) => return invalid(e),
+    };
+    match run(&app, sql, params).await {
+        Ok(reply) => {
+            let rows = retention_rows(reply["data"].as_array().map(Vec::as_slice).unwrap_or(&[]));
+            Json(json!({"rows": rows, "stats": reply["statistics"]})).into_response()
+        }
+        Err(r) => r,
+    }
+}
+
+#[derive(Deserialize)]
+pub struct JourneysReq {
+    #[serde(flatten)]
+    scope: Scope,
+    /// Pages per journey, 2 to 6.
+    #[serde(default = "four")]
+    steps: u32,
+    limit: Option<u32>,
+}
+
+fn four() -> u32 {
+    4
+}
+
+/// The first pages of each visit, in order and without immediate repeats.
+/// A visit with a single page is not a journey and is left out.
+fn journeys_sql(app: &App, req: &JourneysReq) -> Result<(String, Vec<(String, String)>), Bad> {
+    if !(2..=6).contains(&req.steps) {
+        return Err(bad("a journey has between 2 and 6 steps"));
+    }
+    let mut params = Params::default();
+    let built = scope_sql(app, &req.scope, &mut params)?;
+    let sql = format!(
+        "SELECT items, count() AS count FROM (SELECT visit_id, \
+         arraySlice(arrayCompact(arrayMap(x -> x.2, arraySort(groupArray(500)((ts, path))))), 1, {steps}) AS items \
+         FROM {db}.events WHERE {cond} AND kind = 'pageview' GROUP BY visit_id HAVING length(items) >= 2) \
+         GROUP BY items ORDER BY count DESC, items ASC LIMIT {limit}",
+        steps = req.steps,
+        db = app.ch.db,
+        cond = built.conditions,
+        limit = req.limit.unwrap_or(50).clamp(1, 1000)
+    );
+    Ok((sql, params.0))
+}
+
+/// Every journey has the same length: what a visit did not reach is null.
+fn pad_journeys(data: &[Value], steps: usize) -> Vec<Value> {
+    data.iter()
+        .map(|r| {
+            let mut items: Vec<Value> = r["items"].as_array().cloned().unwrap_or_default();
+            items.resize(steps, Value::Null);
+            json!({"items": items, "count": r["count"]})
+        })
+        .collect()
+}
+
+pub async fn journeys(State(app): State<Arc<App>>, headers: HeaderMap, Json(req): Json<JourneysReq>) -> Response {
+    if !authorised(&app, &headers) {
+        return deny();
+    }
+    let (sql, params) = match journeys_sql(&app, &req) {
+        Ok(v) => v,
+        Err(e) => return invalid(e),
+    };
+    match run(&app, sql, params).await {
+        Ok(reply) => {
+            let rows = pad_journeys(reply["data"].as_array().map(Vec::as_slice).unwrap_or(&[]), req.steps as usize);
+            Json(json!({"rows": rows, "stats": reply["statistics"]})).into_response()
+        }
+        Err(r) => r,
+    }
+}
+
+#[derive(Deserialize)]
+pub struct TopReq {
+    #[serde(flatten)]
+    scope: Scope,
+    limit: Option<u32>,
+}
+
+/// The page each visit started on (`first`) or ended on.
+fn edge_sql(app: &App, req: &TopReq, first: bool) -> Result<(String, Vec<(String, String)>), Bad> {
+    let mut params = Params::default();
+    let built = scope_sql(app, &req.scope, &mut params)?;
+    let sql = format!(
+        "SELECT p AS path, count() AS visits FROM (SELECT visit_id, {pick}(path, ts) AS p FROM {db}.events \
+         WHERE {cond} AND kind = 'pageview' GROUP BY visit_id) GROUP BY p ORDER BY visits DESC, p ASC LIMIT {limit}",
+        pick = if first { "argMin" } else { "argMax" },
+        db = app.ch.db,
+        cond = built.conditions,
+        limit = req.limit.unwrap_or(25).clamp(1, 1000)
+    );
+    Ok((sql, params.0))
+}
+
+pub async fn entry_exit(State(app): State<Arc<App>>, headers: HeaderMap, Json(req): Json<TopReq>) -> Response {
+    if !authorised(&app, &headers) {
+        return deny();
+    }
+    let ((e_sql, e_params), (x_sql, x_params)) = match (edge_sql(&app, &req, true), edge_sql(&app, &req, false)) {
+        (Ok(e), Ok(x)) => (e, x),
+        (Err(e), _) | (_, Err(e)) => return invalid(e),
+    };
+    let (entry, exit) = tokio::join!(run(&app, e_sql, e_params), run(&app, x_sql, x_params));
+    match (entry, exit) {
+        (Ok(e), Ok(x)) => Json(json!({"entry": e["data"], "exit": x["data"]})).into_response(),
+        (Err(r), _) | (_, Err(r)) => r,
+    }
+}
+
+// ───────────────────────────── errors ─────────────────────────────
+
+/// Errors grouped into issues: one per name and message.
+fn errors_sql(app: &App, req: &TopReq) -> Result<[(String, Vec<(String, String)>); 2], Bad> {
+    let mut p1 = Params::default();
+    let b1 = scope_sql(app, &req.scope, &mut p1)?;
+    let list = format!(
+        "SELECT lower(hex(sipHash64(name, props_s['message']))) AS id, name, props_s['message'] AS message, count() AS occurrences, \
+         uniq(visit_id) AS visits, concat(replaceOne(toString(min(ts)), ' ', 'T'), 'Z') AS first_seen, \
+         concat(replaceOne(toString(max(ts)), ' ', 'T'), 'Z') AS last_seen FROM {db}.events WHERE {cond} AND kind = 'error' \
+         GROUP BY name, message ORDER BY occurrences DESC, last_seen DESC LIMIT {limit}",
+        db = app.ch.db,
+        cond = b1.conditions,
+        limit = req.limit.unwrap_or(20).clamp(1, 1000)
+    );
+    let mut p2 = Params::default();
+    let b2 = scope_sql(app, &req.scope, &mut p2)?;
+    let totals = format!(
+        "SELECT count() AS occurrences, uniq(visit_id) AS visits, uniq(name, props_s['message']) AS issues FROM {}.events WHERE {} AND kind = 'error'",
+        app.ch.db, b2.conditions
+    );
+    Ok([(list, p1.0), (totals, p2.0)])
+}
+
+pub async fn errors(State(app): State<Arc<App>>, headers: HeaderMap, Json(req): Json<TopReq>) -> Response {
+    if !authorised(&app, &headers) {
+        return deny();
+    }
+    let [(l_sql, l_params), (t_sql, t_params)] = match errors_sql(&app, &req) {
+        Ok(v) => v,
+        Err(e) => return invalid(e),
+    };
+    let (list, totals) = tokio::join!(run(&app, l_sql, l_params), run(&app, t_sql, t_params));
+    match (list, totals) {
+        (Ok(l), Ok(t)) => Json(json!({
+            "occurrences": t["data"][0]["occurrences"],
+            "visits": t["data"][0]["visits"],
+            "issues": t["data"][0]["issues"],
+            "rows": l["data"],
+        }))
+        .into_response(),
+        (Err(r), _) | (_, Err(r)) => r,
+    }
+}
+
+// ───────────────────────────── raw rows ─────────────────────────────
+
+/// What `/v1/reports/rows` may return of an event.
+const ROW_COLUMNS: &[&str] = &[
+    "ts", "kind", "name", "path", "title", "hostname", "visitor_id", "visit_id", "distinct_id", "country", "region", "city",
+    "browser", "os", "device", "screen", "language", "referrer_domain", "utm_source", "utm_medium", "utm_campaign", "el_tag",
+    "el_text", "el_selector", "el_href", "click_x", "click_y", "view_w", "view_h", "active_ms", "scroll_pct",
+];
+const ROW_DEFAULT: &[&str] = &["ts", "kind", "name", "path", "visitor_id", "visit_id"];
+const ROWS_MAX: u32 = 50_000;
+
+#[derive(Deserialize)]
+pub struct RowsReq {
+    #[serde(flatten)]
+    scope: Scope,
+    #[serde(default)]
+    columns: Vec<String>,
+    /// Adds `props`: the custom properties of each event as one object.
+    #[serde(default)]
+    props: bool,
+    /// `desc` (newest first, the default) or `asc`.
+    order: Option<String>,
+    limit: Option<u32>,
+}
+
+/// Returns the SQL, its parameters and the limit asked for. The query asks
+/// for one row more than the limit, which is how the caller learns that
+/// there was more.
+fn rows_sql(app: &App, req: &RowsReq) -> Result<(String, Vec<(String, String)>, usize), Bad> {
+    let mut params = Params::default();
+    let built = scope_sql(app, &req.scope, &mut params)?;
+    let columns: Vec<&str> = if req.columns.is_empty() { ROW_DEFAULT.to_vec() } else { req.columns.iter().map(String::as_str).collect() };
+    let mut select = Vec::new();
+    for c in &columns {
+        if !ROW_COLUMNS.contains(c) {
+            return Err(bad(format!("unknown column `{c}`")));
+        }
+        // The time goes out under another name: an alias called `ts` would
+        // replace the column in the WHERE clause.
+        select.push(if *c == "ts" { "concat(replaceOne(toString(ts), ' ', 'T'), 'Z') AS ts_iso".to_string() } else { (*c).to_string() });
+    }
+    if req.props {
+        select.push("props_s".into());
+        select.push("props_n".into());
+    }
+    let order = match req.order.as_deref() {
+        None | Some("desc") => "DESC",
+        Some("asc") => "ASC",
+        Some(other) => return Err(bad(format!("unknown order `{other}`"))),
+    };
+    let limit = req.limit.unwrap_or(1000).clamp(1, ROWS_MAX) as usize;
+    let sql = format!("SELECT {} FROM {}.events WHERE {} ORDER BY ts {order} LIMIT {}", select.join(", "), app.ch.db, built.conditions, limit + 1);
+    Ok((sql, params.0, limit))
+}
+
+/// Cuts the extra row, renames the time and folds the two property maps
+/// into one object.
+fn tidy_rows(mut data: Vec<Value>, limit: usize, props: bool) -> (Vec<Value>, bool) {
+    let capped = data.len() > limit;
+    data.truncate(limit);
+    for row in &mut data {
+        let Some(obj) = row.as_object_mut() else { continue };
+        if let Some(ts) = obj.remove("ts_iso") {
+            obj.insert("ts".into(), ts);
+        }
+        if props {
+            let mut all = serde_json::Map::new();
+            for key in ["props_s", "props_n"] {
+                if let Some(Value::Object(map)) = obj.remove(key) {
+                    all.extend(map);
+                }
+            }
+            obj.insert("props".into(), Value::Object(all));
+        }
+    }
+    (data, capped)
+}
+
+pub async fn rows(State(app): State<Arc<App>>, headers: HeaderMap, Json(req): Json<RowsReq>) -> Response {
+    if !authorised(&app, &headers) {
+        return deny();
+    }
+    let (sql, params, limit) = match rows_sql(&app, &req) {
+        Ok(v) => v,
+        Err(e) => return invalid(e),
+    };
+    match run(&app, sql, params).await {
+        Ok(mut reply) => {
+            let data = match reply.get_mut("data").map(Value::take) {
+                Some(Value::Array(a)) => a,
+                _ => Vec::new(),
+            };
+            let (rows, capped) = tidy_rows(data, limit, req.props);
+            Json(json!({"rows": rows, "capped": capped, "stats": reply["statistics"]})).into_response()
+        }
+        Err(r) => r,
+    }
+}
+
+#[cfg(test)]
+mod report_tests {
+    use super::*;
+
+    #[test]
+    fn retention_adds_group_size_and_share() {
+        let data = vec![
+            json!({"date": "2026-11-25", "day": 0, "returned": 31}),
+            json!({"date": "2026-11-25", "day": 1, "returned": 4}),
+            json!({"date": "2026-11-26", "day": 0, "returned": 3}),
+            json!({"date": "2026-11-26", "day": 2, "returned": 1}),
+        ];
+        let rows = retention_rows(&data);
+        assert_eq!(rows[0], json!({"date": "2026-11-25", "day": 0, "visitors": 31, "returned": 31, "percentage": 100.0}));
+        assert_eq!(rows[1], json!({"date": "2026-11-25", "day": 1, "visitors": 31, "returned": 4, "percentage": 12.9}));
+        assert_eq!(rows[3], json!({"date": "2026-11-26", "day": 2, "visitors": 3, "returned": 1, "percentage": 33.3}));
+    }
+
+    #[test]
+    fn journeys_all_have_the_same_length() {
+        let data = vec![json!({"items": ["/", "/pricing"], "count": 9}), json!({"items": ["/", "/a", "/b", "/c"], "count": 2})];
+        let rows = pad_journeys(&data, 4);
+        assert_eq!(rows[0], json!({"items": ["/", "/pricing", null, null], "count": 9}));
+        assert_eq!(rows[1], json!({"items": ["/", "/a", "/b", "/c"], "count": 2}));
+    }
+
+    #[test]
+    fn rows_fold_properties_and_say_when_there_was_more() {
+        let data = vec![
+            json!({"ts_iso": "2026-11-30T18:01:09.123Z", "path": "/closet", "props_s": {"element": "Subir"}, "props_n": {"x": 120.0, "y": 640.0}}),
+            json!({"ts_iso": "2026-11-30T18:01:08.000Z", "path": "/closet", "props_s": {}, "props_n": {}}),
+            json!({"ts_iso": "2026-11-30T18:01:07.000Z", "path": "/", "props_s": {}, "props_n": {}}),
+        ];
+        let (rows, capped) = tidy_rows(data, 2, true);
+        assert!(capped);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0], json!({"ts": "2026-11-30T18:01:09.123Z", "path": "/closet", "props": {"element": "Subir", "x": 120.0, "y": 640.0}}));
+        assert_eq!(rows[1]["props"], json!({}));
+
+        let (rows, capped) = tidy_rows(vec![json!({"path": "/"})], 2, false);
+        assert!(!capped);
+        assert_eq!(rows[0], json!({"path": "/"}));
+    }
+
+    #[test]
+    fn clock_dimensions_are_known() {
+        assert_eq!(clock_part("weekday"), Some("toDayOfWeek"));
+        assert_eq!(clock_part("hour"), Some("toHour"));
+        assert_eq!(clock_part("path"), None);
+    }
+
+    #[test]
+    fn every_default_row_column_is_allowed() {
+        for c in ROW_DEFAULT {
+            assert!(ROW_COLUMNS.contains(c), "{c}");
+        }
+    }
 }

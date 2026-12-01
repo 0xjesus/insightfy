@@ -149,11 +149,13 @@ Every read endpoint needs `Authorization: Bearer <api key>`. All of them take th
 
 The reply has `rows`, `dimensions`, `stats` and `source`: `events_hourly` when the hourly rollup answered, `events` otherwise. The rollup answers a query that asks only for `events`, `visitors`, `visits`, `pageviews`, `custom_events`, `clicks`, `rage_clicks`, `dead_clicks`, `errors` or `active_seconds`, grouped and filtered only by `kind`, `traffic_type`, `hostname` or `path`, whose `from` and `to` fall on whole hours, in a time zone with a whole-hour offset. Dimension columns come back as `d0`, `d1`, … in the order requested; with a granularity the time column is `t`.
 
-Metrics: `events`, `visitors`, `visits`, `people`, `pageviews`, `custom_events`, `clicks`, `rage_clicks`, `dead_clicks`, `errors`, `active_seconds`, `avg_active_seconds`, `avg_scroll_pct`, `revenue`, `lcp_p75`, `inp_p75`, `cls_p75`, `fcp_p75`, `ttfb_p75`.
+Metrics: `events`, `visitors`, `visits`, `people`, `pageviews`, `custom_events`, `clicks`, `rage_clicks`, `dead_clicks`, `errors`, `active_seconds`, `avg_active_seconds`, `avg_scroll_pct`, `revenue`, `lcp_p75`, `inp_p75`, `cls_p75`, `fcp_p75`, `ttfb_p75`, `vitals` (how many web vitals measurements). A percentile with no data is `null`.
 
 Dimensions and filter fields: `kind`, `name`, `tag`, `source`, `hostname`, `path`, `query`, `fragment`, `title`, `referrer_domain`, `referrer_path`, `utm_source`, `utm_medium`, `utm_campaign`, `utm_content`, `utm_term`, `click_id_type`, `browser`, `os`, `device`, `screen`, `language`, `country`, `region`, `city`, `traffic_type`, `bot_reason`, `el_tag`, `el_text`, `el_selector`, `el_href`, `currency`, `distinct_id`. A custom property is written `prop:<key>` (text) or `num:<key>` (number).
 
 Operators: `eq`, `neq`, `in`, `not_in` on any field; `contains`, `starts_with` on text; `gt`, `gte`, `lt`, `lte` on numbers (`active_ms`, `scroll_pct`, `revenue`, `click_x`, `click_y`, the web vitals, and `num:<key>`).
+
+Two more dimensions come from the clock in the request's `timezone`: `weekday` (1 = Monday to 7 = Sunday) and `hour` (0 to 23). They group, they do not filter.
 
 Granularity: `hour`, `day`, `week` (starting Monday), `month`. `limit` defaults to 1000 and is capped at 10000.
 
@@ -165,9 +167,16 @@ Granularity: `hour`, `day`, `week` (starting Monday), `month`. `limit` defaults 
 | `POST /v1/reports/funnel` | `steps`: 2 to 12 of `{kind, name, path}`; `window_seconds` (default 86400) | Visitors that reached each step, share of the first step, drop from the previous one. |
 | `POST /v1/reports/frustration` | none | The 50 elements with most rage and dead clicks, and how many visits were frustrated. A visit is frustrated when rage clicks × 2 + errors × 2 + dead clicks reaches 3. |
 | `POST /v1/reports/intent` | none | Visits by intent. Low: under 5 seconds or no interaction. High: 2 or more interactions and either a custom event or 3 pageviews. Medium: the rest. |
-| `POST /v1/reports/replays` | only `website`, `from`, `to`, `timezone`, `limit` (default 100) | The recorded visits of the period, newest first: `visit`, start, seconds, events, bytes, pages, whether it is `playable` (it has a full snapshot) and the visitor's browser, OS, device and country. |
+| `POST /v1/reports/replays` | only `website`, `from`, `to`, `timezone`, `limit` (default 100) | The recorded visits of the period, newest first: `visit`, start, seconds, events, bytes, pages, whether it is `playable` (it has a full snapshot) and the visitor's browser, OS, device, country and city. |
 | `POST /v1/reports/replay` | `website`, `visit` | Every rrweb event of that visit, in order, as `events`. |
 | `POST /v1/reports/heatmap` | `path`: the page or screen; `grid` (default 100, cells per side) | Up to 5,000 points `{x, y, n}` where `x` and `y` are fractions of the page or screen (0 to 1) and `n` the clicks there, plus total clicks, visits and the three most common sizes. Use `filters` to keep one kind of event, for example `{"field": "name", "value": "tap"}`. |
+| `POST /v1/reports/retention` | none | One row per first day and day offset: `date` (the day the group was first seen, in `timezone`), `day`, `visitors` (size of the group), `returned` (how many were active that day) and `percentage`. Day 0 is the whole group. |
+| `POST /v1/reports/journeys` | `steps` (2 to 6, default 4); `limit` (default 50) | The most common first pages of a visit, in order and without immediate repeats: `items` (always `steps` long, `null` where the visit ended) and `count`. Visits with one page are left out. |
+| `POST /v1/reports/entry_exit` | `limit` (default 25) | `entry` and `exit`: the pages visits started and ended on, each as `{path, visits}`. |
+| `POST /v1/reports/errors` | `limit` (default 20) | `occurrences`, `visits` and `issues` for the period, and `rows`: one issue per error name and message, with `id`, `occurrences`, `visits`, `first_seen` and `last_seen`. |
+| `POST /v1/reports/rows` | `columns`; `props` (default false); `order`: `desc` (default) or `asc`; `limit` (default 1000, at most 50000) | The events themselves, for what a client wants to count on its side. `capped` is true when there were more rows than the limit. |
+
+`/v1/reports/rows` returns these columns: `ts`, `kind`, `name`, `path`, `title`, `hostname`, `visitor_id`, `visit_id`, `distinct_id`, `country`, `region`, `city`, `browser`, `os`, `device`, `screen`, `language`, `referrer_domain`, `utm_source`, `utm_medium`, `utm_campaign`, `el_tag`, `el_text`, `el_selector`, `el_href`, `click_x`, `click_y`, `view_w`, `view_h`, `active_ms`, `scroll_pct`. Without `columns` it returns `ts`, `kind`, `name`, `path`, `visitor_id` and `visit_id`. `ts` is ISO 8601 in UTC. With `props: true` each row carries `props`, one object with the custom properties of the event: text as strings, numbers as numbers.
 
 ## Admin API
 
