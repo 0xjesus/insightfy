@@ -19,6 +19,9 @@ pub struct Config {
     /// Bearer keys for the query API and for server-side events.
     #[serde(default)]
     pub api_keys: Vec<String>,
+    /// Bearer keys that may also use the admin API (websites and keys).
+    #[serde(default)]
+    pub admin_keys: Vec<String>,
     #[serde(default)]
     pub websites: Vec<Website>,
 }
@@ -69,6 +72,15 @@ pub struct Ingest {
     /// behind a reverse proxy, turn it off when exposed directly.
     #[serde(default = "d_true")]
     pub trust_proxy_headers: bool,
+    /// Events one address may send per minute before it is answered 429.
+    /// Requests with an API key are not limited. 0 disables the limit.
+    #[serde(default = "d_rate")]
+    pub rate_limit_per_minute: u32,
+    /// A GeoIP database in `.mmdb` format. When set, the country, region
+    /// and city of each event come from it (unless a proxy header already
+    /// says the country).
+    #[serde(default)]
+    pub geo_db: Option<PathBuf>,
     /// Discard bot traffic instead of storing it labelled.
     #[serde(default)]
     pub drop_bots: bool,
@@ -88,6 +100,8 @@ impl Default for Ingest {
             spool_dir: d_spool(),
             visit_timeout_secs: d_visit_timeout(),
             trust_proxy_headers: true,
+            rate_limit_per_minute: d_rate(),
+            geo_db: None,
             drop_bots: false,
             respect_dnt: false,
         }
@@ -116,6 +130,7 @@ fn d_queue() -> usize { 500_000 }
 fn d_spool() -> PathBuf { PathBuf::from("./spool") }
 fn d_visit_timeout() -> i64 { 1800 }
 fn d_true() -> bool { true }
+fn d_rate() -> u32 { 3000 }
 
 impl Config {
     pub fn load() -> Result<Self, String> {
@@ -132,6 +147,11 @@ impl Config {
         if let Some(v) = env("INSIGHTFY_CLICKHOUSE_PASSWORD") { cfg.clickhouse.password = v; }
         if let Some(v) = env("INSIGHTFY_API_KEYS") {
             cfg.api_keys = v.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+        }
+
+        if let Some(v) = env("INSIGHTFY_GEO_DB") { cfg.ingest.geo_db = Some(PathBuf::from(v)); }
+        if let Some(v) = env("INSIGHTFY_ADMIN_KEYS") {
+            cfg.admin_keys = v.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
         }
 
         if cfg.secret.len() < 16 {

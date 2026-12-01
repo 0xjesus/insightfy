@@ -10,6 +10,7 @@ aho-corasick = "1.1.5"
 axum = { version = "0.8.9", features = ["http2"] }
 bytes = "1.12.2"
 dashmap = "6.2.1"
+maxminddb = "0.33.0"
 mimalloc = "0.1.52"
 percent-encoding = "2.3.2"
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "json", "query"] }
@@ -21,7 +22,7 @@ toml = "1.2.3"
 tower-http = { version = "0.7.1", features = ["cors", "limit", "trace"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
-uuid = { version = "1.29.3", features = ["v7", "fast-rng", "serde"] }
+uuid = { version = "1.29.3", features = ["v7", "fast-rng", "serde", "v4"] }
 
 [dev-dependencies]
 chrono = { version = "0.4.45", default-features = false, features = ["std", "clock"] }

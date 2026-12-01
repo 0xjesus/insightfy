@@ -19,7 +19,7 @@
     (attr('do-not-track') === 'true' && navigator.doNotTrack === '1');
 
   var FLUSH_MS = 2000, MAX_QUEUE = 40;
-  var queue = [], timer = 0, person = '';
+  var queue = [], timer = 0, person = '', visitToken = '';
 
   function currentUrl() { return location.pathname + location.search; }
 
@@ -36,12 +36,18 @@
       screen: w.screen.width + 'x' + w.screen.height,
       language: navigator.language,
       id: person,
+      visit_token: visitToken,
       sent_at: Date.now(),
       events: queue.splice(0)
     });
     // A string body is sent as text/plain: no CORS preflight.
     if (leaving && navigator.sendBeacon && navigator.sendBeacon(endpoint, body)) return;
-    fetch(endpoint, { method: 'POST', body: body, keepalive: body.length < 60000, credentials: 'omit' }).catch(function () {});
+    // The reply carries a token that lets any server instance continue this
+    // visit; it lives only in this page's memory.
+    fetch(endpoint, { method: 'POST', body: body, keepalive: body.length < 60000, credentials: 'omit' })
+      .then(function (r) { return r.ok ? r.json() : null; })
+      .then(function (reply) { if (reply && reply.visit_token) visitToken = reply.visit_token; })
+      .catch(function () {});
   }
 
   function push(event) {
@@ -167,13 +173,51 @@
     return true;
   }
 
-  // Dead: a click on something that looks clickable, after which nothing
-  // near it changes, nothing loads and the page does not move. "Near it"
-  // matters: a page with animations changes hundreds of times a second on
-  // its own, so only changes around the clicked element, or new nodes placed
-  // directly under <body> (dialogs, toasts), count as a response.
+  // Dead: a click on something that looks clickable, after which the page
+  // does not respond: nothing changes that was not already changing by
+  // itself, nothing loads, and the page does not move.
+  //
+  // "By itself" matters: a page with animations changes hundreds of times a
+  // second on its own. So while nobody is touching the page the tracker
+  // notes what changes unprompted. Each change counts for the element and
+  // for its parent, because a carousel changes a different child every few
+  // seconds and it is the container that gives the pattern away. Three
+  // unprompted changes make an element, or the children of a container,
+  // `noisy`. After a click, a change to anything that is not noisy counts
+  // as a response, wherever it is on the page; a noisy change counts only
+  // when it is next to what was clicked.
   var REGION = 'section,article,form,dialog,nav,header,footer,main,aside,[role="dialog"],[role="tabpanel"],[role="menu"]';
-  var deadLeft = 5, watching = false;
+  var OBSERVE = { childList: true, subtree: true, attributes: true, characterData: true };
+  var unprompted = w.WeakMap ? new WeakMap() : null;
+  var lastInput = 0, deadLeft = 5, watching = false;
+
+  function touched() { lastInput = Date.now(); }
+  function quiet() { return Date.now() - lastInput > 1500; }
+  // <body> and <html> are everyone's ancestors: they never carry noise.
+  function carrier(n) { return n && n.nodeType === 1 && n !== d.body && n !== d.documentElement; }
+  function bump(n) {
+    if (!carrier(n)) return;
+    var seen = unprompted.get(n) || 0;
+    if (seen < 3) unprompted.set(n, seen + 1);
+  }
+  function isNoisy(node) {
+    if (!unprompted) return false;
+    var el = node.nodeType === 1 ? node : node.parentNode;
+    return unprompted.get(el) >= 3 || (carrier(el && el.parentNode) && unprompted.get(el.parentNode) >= 3);
+  }
+  function watchAmbient() {
+    if (!unprompted || !w.MutationObserver) return;
+    new MutationObserver(function (list) {
+      // Changes soon after someone touched the page may be a response to it.
+      if (!quiet() || d.visibilityState !== 'visible') return;
+      for (var i = 0; i < list.length; i++) {
+        var target = list[i].target;
+        if (target.nodeType === 1) bump(target);
+        bump(target.parentNode);
+      }
+    }).observe(d.documentElement, OBSERVE);
+  }
+
   function watchDead(el, info) {
     if (watching || deadLeft <= 0 || !w.MutationObserver) return;
     var tag = el.tagName;
@@ -186,11 +230,11 @@
     var resources = w.performance && performance.getEntriesByType ? performance.getEntriesByType('resource').length : 0;
     var observer = new MutationObserver(function (list) {
       for (var i = 0; i < list.length && !alive; i++) {
-        var m = list[i];
-        alive = region.contains(m.target) || (m.target === d.body && m.addedNodes.length > 0);
+        var target = list[i].target;
+        alive = region.contains(target) || !isNoisy(target);
       }
     });
-    observer.observe(d.documentElement, { childList: true, subtree: true, attributes: true, characterData: true });
+    observer.observe(d.documentElement, OBSERVE);
     setTimeout(function () {
       observer.disconnect();
       watching = false;
@@ -284,6 +328,8 @@
   }
 
   d.addEventListener('click', onClick, true);
+  ['pointerdown', 'keydown', 'wheel', 'touchstart'].forEach(function (name) { w.addEventListener(name, touched, { capture: true, passive: true }); });
+  watchAmbient();
   w.addEventListener('scroll', measureScroll, { passive: true });
   w.addEventListener('focus', resume);
   w.addEventListener('blur', pause);

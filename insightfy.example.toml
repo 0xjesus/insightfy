@@ -11,6 +11,9 @@ secret = ""
 # Bearer keys for the query API and for events sent from your backend.
 api_keys = ["ifk_change_me"]
 
+# Keys that may also add and remove websites and keys through the admin API.
+admin_keys = []
+
 [clickhouse]
 # Default: port 8123 on the loopback address.
 # url = "http://<clickhouse-host>:8123"
@@ -26,6 +29,8 @@ queue_capacity = 500000      # rows waiting for the writer; beyond it, 503
 spool_dir = "./spool"        # batches ClickHouse refused, replayed later
 visit_timeout_secs = 1800
 trust_proxy_headers = true   # false when exposed without a reverse proxy
+rate_limit_per_minute = 3000 # events one address may send per minute; 0 = no limit
+# geo_db = "./geo/city.mmdb" # GeoIP database (.mmdb) for country, region, city
 drop_bots = false            # false = store bots labelled; true = discard
 respect_dnt = false
 

@@ -189,6 +189,8 @@ pub struct UrlParts {
     pub host: String,
     pub path: String,
     pub query: String,
+    /// What follows `#`, without it. Single-page apps route with it.
+    pub fragment: String,
 }
 
 /// Accepts a full URL or a bare path. Never fails: analytics input is messy
@@ -206,13 +208,16 @@ pub fn split_url(raw: &str) -> UrlParts {
         }
         None => (String::new(), raw),
     };
-    let rest = rest.split('#').next().unwrap_or(rest);
+    let (rest, fragment) = match rest.find('#') {
+        Some(i) => (&rest[..i], &rest[i + 1..]),
+        None => (rest, ""),
+    };
     let (path, query) = match rest.find('?') {
         Some(i) => (&rest[..i], &rest[i + 1..]),
         None => (rest, ""),
     };
     let path = if path.is_empty() { "/" } else { path };
-    UrlParts { host, path: path.to_string(), query: query.to_string() }
+    UrlParts { host, path: path.to_string(), query: query.to_string(), fragment: fragment.to_string() }
 }
 
 pub fn strip_www(host: &str) -> &str {
@@ -336,7 +341,9 @@ mod tests {
     #[test]
     fn urls_and_paths() {
         let u = split_url("https://www.Example.com:443/get?utm_source=meta&x=1#top");
-        assert_eq!(u, UrlParts { host: "www.example.com".into(), path: "/get".into(), query: "utm_source=meta&x=1".into() });
+        assert_eq!(u, UrlParts { host: "www.example.com".into(), path: "/get".into(), query: "utm_source=meta&x=1".into(), fragment: "top".into() });
+        assert_eq!(split_url("/app#/settings/billing").fragment, "/settings/billing");
+        assert_eq!(split_url("/plain").fragment, "");
         assert_eq!(split_url("/admin?tab=2").path, "/admin");
         assert_eq!(split_url("").path, "/");
         assert_eq!(split_url("https://example.com").path, "/");

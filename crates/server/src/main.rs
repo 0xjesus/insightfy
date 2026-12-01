@@ -7,9 +7,13 @@ mod clickhouse;
 mod clock;
 mod config;
 mod enrich;
+mod geo;
+mod admin;
 mod ingest;
+mod limit;
 mod metrics;
 mod query;
+mod registry;
 mod session;
 mod writer;
 
@@ -64,6 +68,18 @@ async fn health(State(app): State<Arc<App>>) -> Response {
 
 async fn prometheus(State(app): State<Arc<App>>) -> String {
     app.metrics.render(app.writer.depth(), app.sessions.live())
+}
+
+/// Writes the live visits next to the spool, atomically.
+async fn save_visits(app: &App, path: &std::path::Path) {
+    let tmp = path.with_extension("tmp");
+    let written = async {
+        tokio::fs::write(&tmp, app.sessions.snapshot()).await?;
+        tokio::fs::rename(&tmp, path).await
+    };
+    if let Err(e) = written.await {
+        tracing::warn!("could not save live visits: {e}");
+    }
 }
 
 async fn shutdown_signal() {
@@ -123,32 +139,68 @@ async fn run() -> Result<(), String> {
     let (writer, writer_task) =
         writer::spawn(&cfg.ingest, ch.clone(), metrics.clone(), stop_rx).map_err(|e| format!("spool directory: {e}"))?;
 
+    let geo = match &cfg.ingest.geo_db {
+        Some(path) => {
+            let geo = geo::Geo::open(path)?;
+            tracing::info!(file = %path.display(), "geo database loaded");
+            Some(geo)
+        }
+        None => None,
+    };
+
     let app = Arc::new(App {
-        sites: cfg.website_index(),
-        api_keys: cfg.api_keys.iter().cloned().collect(),
+        registry: registry::Registry::new(&cfg),
         sessions: session::Sessions::new(&cfg.secret, cfg.ingest.visit_timeout_secs),
+        limiter: limit::RateLimiter::new(cfg.ingest.rate_limit_per_minute),
+        geo,
         writer,
         metrics,
         ch,
         cfg,
     });
-    for site in app.sites.values() {
+    if let Err(e) = app.registry.refresh(&app.ch).await {
+        tracing::warn!("could not read websites and keys from clickhouse yet: {e}");
+    }
+    for site in app.registry.sites().values() {
         tracing::info!(id = %site.id, name = %site.name, domains = ?site.domains, "website");
     }
-    if app.sites.is_empty() {
-        tracing::warn!("no websites configured: every event will be rejected");
+    if app.registry.sites().is_empty() {
+        tracing::warn!("no websites yet: every event is rejected until one is added (config file or admin API)");
     }
-    if app.api_keys.is_empty() {
-        tracing::warn!("no api_keys configured: the query API will refuse every request");
+    if app.registry.key_count() == 0 {
+        tracing::warn!("no API keys: the query and admin APIs refuse every request");
     }
 
-    // Forget finished visits once a minute.
-    let sweeper = app.clone();
+    // Pick up websites and keys added through the admin API, here or on
+    // another instance.
+    let reader = app.clone();
     tokio::spawn(async move {
-        let mut tick = tokio::time::interval(Duration::from_secs(60));
+        let mut tick = tokio::time::interval(Duration::from_secs(10));
+        loop {
+            tick.tick().await;
+            if let Err(e) = reader.registry.refresh(&reader.ch).await {
+                tracing::debug!("registry refresh failed: {e}");
+            }
+        }
+    });
+
+    // Visits that were live when the previous process stopped.
+    let snapshot_path = app.cfg.ingest.spool_dir.join("visits.snapshot");
+    if let Ok(text) = std::fs::read_to_string(&snapshot_path) {
+        let restored = app.sessions.restore(&text, clock::now_ms());
+        tracing::info!(restored, "visits restored from the last run");
+    }
+
+    // Every half minute: forget finished visits and save the live ones.
+    let sweeper = app.clone();
+    let sweeper_path = snapshot_path.clone();
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(30));
         loop {
             tick.tick().await;
             sweeper.sessions.evict(clock::now_ms());
+            sweeper.limiter.evict(clock::now_ms());
+            save_visits(&sweeper, &sweeper_path).await;
         }
     });
 
@@ -168,6 +220,10 @@ async fn run() -> Result<(), String> {
         .route("/v1/reports/frustration", post(query::frustration))
         .route("/v1/reports/intent", post(query::intent))
         .route("/v1/reports/heatmap", post(query::heatmap))
+        .route("/v1/admin/websites", get(admin::list_websites).post(admin::put_website))
+        .route("/v1/admin/websites/{id}", axum::routing::delete(admin::delete_website))
+        .route("/v1/admin/keys", get(admin::list_keys).post(admin::create_key))
+        .route("/v1/admin/keys/{id}", axum::routing::delete(admin::delete_key))
         .layer(DefaultBodyLimit::max(64 * 1024));
     let router = Router::new()
         .merge(collect)
@@ -178,7 +234,7 @@ async fn run() -> Result<(), String> {
         .with_state(app.clone());
 
     let listener = tokio::net::TcpListener::bind(&app.cfg.listen).await.map_err(|e| format!("cannot listen on {}: {e}", app.cfg.listen))?;
-    tracing::info!(listen = %app.cfg.listen, websites = app.sites.len(), "insightfy is up");
+    tracing::info!(listen = %app.cfg.listen, websites = app.registry.sites().len(), "insightfy is up");
     axum::serve(listener, router.into_make_service_with_connect_info::<SocketAddr>())
         .with_graceful_shutdown(shutdown_signal())
         .await
@@ -188,5 +244,6 @@ async fn run() -> Result<(), String> {
     tracing::info!("shutting down, flushing queued events");
     let _ = stop_tx.send(true);
     let _ = writer_task.await;
+    save_visits(&app, &snapshot_path).await;
     Ok(())
 }

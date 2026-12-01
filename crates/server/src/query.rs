@@ -42,12 +42,56 @@ const METRICS: &[(&str, &str)] = &[
 ];
 
 const DIMENSIONS: &[&str] = &[
-    "kind", "name", "tag", "source", "hostname", "path", "query", "title", "referrer_domain",
+    "kind", "name", "tag", "source", "hostname", "path", "query", "fragment", "title", "referrer_domain",
     "referrer_path", "utm_source", "utm_medium", "utm_campaign", "utm_content", "utm_term",
     "click_id_type", "browser", "os", "device", "screen", "language", "country", "region", "city",
     "traffic_type", "bot_reason", "el_tag", "el_text", "el_selector", "el_href", "currency",
     "distinct_id",
 ];
+
+/// What the hourly rollup can answer, and how. A query that asks only for
+/// these, grouped and filtered only by the rollup's own columns, over whole
+/// hours, is read from `events_hourly` instead of scanning `events`.
+const ROLLUP_METRICS: &[(&str, &str)] = &[
+    ("events", "sum(events)"),
+    ("visitors", "uniqMerge(visitors)"),
+    ("visits", "uniqMerge(visits)"),
+    ("pageviews", "sumIf(events, kind = 'pageview')"),
+    ("custom_events", "sumIf(events, kind = 'custom')"),
+    ("clicks", "sumIf(events, kind = 'click')"),
+    ("rage_clicks", "sumIf(events, kind = 'rage_click')"),
+    ("dead_clicks", "sumIf(events, kind = 'dead_click')"),
+    ("errors", "sumIf(events, kind = 'error')"),
+    ("active_seconds", "round(sum(active_ms) / 1000, 1)"),
+];
+const ROLLUP_FIELDS: &[&str] = &["kind", "traffic_type", "hostname", "path"];
+
+/// Time zones whose offset is not a whole number of hours. An hour boundary
+/// there falls in the middle of a rollup bucket, which is kept in UTC.
+const FRACTIONAL_ZONES: &[&str] = &[
+    "Asia/Kolkata", "Asia/Calcutta", "Asia/Colombo", "Asia/Kathmandu", "Asia/Katmandu", "Asia/Tehran",
+    "Asia/Kabul", "Asia/Yangon", "Asia/Rangoon", "Asia/Pyongyang", "Indian/Cocos", "Australia/Adelaide",
+    "Australia/Darwin", "Australia/Broken_Hill", "Australia/Eucla", "Australia/Lord_Howe",
+    "America/St_Johns", "Canada/Newfoundland", "Pacific/Marquesas", "Pacific/Chatham", "Iran", "NZ-CHAT",
+];
+
+/// `YYYY-MM-DD`, `YYYY-MM-DD hh:00` or `YYYY-MM-DD hh:00:00`.
+fn on_the_hour(when: &str) -> bool {
+    let w = when.trim();
+    let date_ok = w.len() >= 10 && w.as_bytes()[..10].iter().enumerate().all(|(i, b)| if i == 4 || i == 7 { *b == b'-' } else { b.is_ascii_digit() });
+    date_ok && (w.len() == 10 || (w.len() == 16 && w.ends_with(":00")) || (w.len() == 19 && w.ends_with(":00:00")))
+}
+
+fn rollup_answers(req: &QueryReq) -> bool {
+    let known = |f: &str| ROLLUP_FIELDS.contains(&f);
+    !req.metrics.is_empty()
+        && req.metrics.iter().all(|m| ROLLUP_METRICS.iter().any(|(name, _)| name == m))
+        && req.dimensions.iter().all(|d| known(d))
+        && req.scope.filters.iter().all(|f| known(&f.field))
+        && on_the_hour(&req.scope.from)
+        && on_the_hour(&req.scope.to)
+        && !FRACTIONAL_ZONES.contains(&req.scope.timezone.as_str())
+}
 
 const NUMERIC: &[&str] = &["active_ms", "scroll_pct", "revenue", "click_x", "click_y", "view_w", "view_h", "lcp", "inp", "cls", "fcp", "ttfb"];
 
@@ -158,14 +202,20 @@ struct Built {
 }
 
 fn scope_sql(app: &App, scope: &Scope, params: &mut Params) -> Result<Built, Bad> {
-    if !app.sites.contains_key(&scope.website) {
+    scope_on(app, scope, params, "ts")
+}
+
+/// `time` is the column the range applies to: `ts` in `events`, `hour` in
+/// the rollup.
+fn scope_on(app: &App, scope: &Scope, params: &mut Params, time: &str) -> Result<Built, Bad> {
+    if !app.registry.has_site(&scope.website) {
         return Err(bad("unknown website"));
     }
     let tz = params.bind("String", scope.timezone.as_str());
     let mut conditions = vec![
         format!("website_id = {}", params.bind("UUID", scope.website.to_string())),
-        format!("ts >= parseDateTimeBestEffort({}, {tz})", params.bind("String", scope.from.as_str())),
-        format!("ts < parseDateTimeBestEffort({}, {tz})", params.bind("String", scope.to.as_str())),
+        format!("{time} >= parseDateTimeBestEffort({}, {tz})", params.bind("String", scope.from.as_str())),
+        format!("{time} < parseDateTimeBestEffort({}, {tz})", params.bind("String", scope.to.as_str())),
     ];
     if !scope.include_bots {
         conditions.push("traffic_type = 'human'".into());
@@ -193,9 +243,12 @@ pub struct QueryReq {
     limit: Option<u32>,
 }
 
-pub fn build_query(app: &App, req: &QueryReq) -> Result<(String, Vec<(String, String)>), Bad> {
+/// Returns the SQL, its parameters and whether it reads the hourly rollup.
+pub fn build_query(app: &App, req: &QueryReq) -> Result<(String, Vec<(String, String)>, bool), Bad> {
+    let rollup = rollup_answers(req);
+    let (table, time, metric_exprs) = if rollup { ("events_hourly", "hour", ROLLUP_METRICS) } else { ("events", "ts", METRICS) };
     let mut params = Params::default();
-    let built = scope_sql(app, &req.scope, &mut params)?;
+    let built = scope_on(app, &req.scope, &mut params, time)?;
     if req.metrics.is_empty() {
         return Err(bad("at least one metric is required"));
     }
@@ -213,7 +266,7 @@ pub fn build_query(app: &App, req: &QueryReq) -> Result<(String, Vec<(String, St
         };
         // Weeks start on Monday (mode 1).
         let week_mode = if g == "week" { ", 1" } else { "" };
-        select.push(format!("toString({unit}(toTimeZone(ts, {}){week_mode})) AS t", built.tz));
+        select.push(format!("toString({unit}(toTimeZone({time}, {}){week_mode})) AS t", built.tz));
         group.push("t".into());
         names.push("t".into());
     }
@@ -225,7 +278,7 @@ pub fn build_query(app: &App, req: &QueryReq) -> Result<(String, Vec<(String, St
         names.push(alias);
     }
     for m in &req.metrics {
-        let expr = METRICS.iter().find(|(name, _)| name == m).map(|(_, e)| *e).ok_or_else(|| bad(format!("unknown metric `{m}`")))?;
+        let expr = metric_exprs.iter().find(|(name, _)| name == m).map(|(_, e)| *e).ok_or_else(|| bad(format!("unknown metric `{m}`")))?;
         select.push(format!("{expr} AS {m}"));
         names.push(m.clone());
     }
@@ -242,7 +295,7 @@ pub fn build_query(app: &App, req: &QueryReq) -> Result<(String, Vec<(String, St
     let limit = req.limit.unwrap_or(1000).clamp(1, 10_000);
     let group_by = if group.is_empty() { String::new() } else { format!(" GROUP BY {}", group.join(", ")) };
     let sql = format!(
-        "SELECT {} FROM {}.events WHERE {}{} ORDER BY {} LIMIT {}",
+        "SELECT {} FROM {}.{table} WHERE {}{} ORDER BY {} LIMIT {}",
         select.join(", "),
         app.ch.db,
         built.conditions,
@@ -250,7 +303,7 @@ pub fn build_query(app: &App, req: &QueryReq) -> Result<(String, Vec<(String, St
         order,
         limit
     );
-    Ok((sql, params.0))
+    Ok((sql, params.0, rollup))
 }
 
 // ───────────────────────────── reports ─────────────────────────────
@@ -429,7 +482,7 @@ fn authorised(app: &App, headers: &HeaderMap) -> bool {
         .get("authorization")
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "))
-        .is_some_and(|k| app.api_keys.contains(k.trim()))
+        .is_some_and(|k| app.registry.role(k).is_some())
 }
 
 fn deny() -> Response {
@@ -458,13 +511,15 @@ pub async fn query(State(app): State<Arc<App>>, headers: HeaderMap, Json(req): J
     if !authorised(&app, &headers) {
         return deny();
     }
-    let (sql, params) = match build_query(&app, &req) {
+    let (sql, params, rollup) = match build_query(&app, &req) {
         Ok(v) => v,
         Err(e) => return invalid(e),
     };
     match run(&app, sql, params).await {
         Ok(reply) => {
             let mut out = shape(reply);
+            // Which table answered: the hourly rollup or the raw events.
+            out["source"] = json!(if rollup { "events_hourly" } else { "events" });
             // Rows come back keyed d0, d1…; say which dimension each one is.
             out["dimensions"] = json!(req.dimensions);
             Json(out).into_response()
@@ -579,5 +634,48 @@ pub async fn heatmap(State(app): State<Arc<App>>, headers: HeaderMap, Json(req):
         }))
         .into_response(),
         (Err(r), _) | (_, Err(r)) => r,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn req(v: Value) -> QueryReq {
+        serde_json::from_value(v).unwrap()
+    }
+
+    fn base() -> Value {
+        json!({"website": "11111111-2222-4333-8444-555555555555", "from": "2026-11-01", "to": "2026-12-01", "metrics": ["pageviews", "visitors"], "dimensions": ["path"]})
+    }
+
+    #[test]
+    fn whole_hours_only() {
+        for ok in ["2026-11-01", "2026-11-01 08:00", "2026-11-01 08:00:00"] {
+            assert!(on_the_hour(ok), "{ok}");
+        }
+        for no in ["2026-11-01 08:30", "2026-11-01 08:00:01", "2026-11-01T08:00:00Z", "yesterday", "2026/11/01", ""] {
+            assert!(!on_the_hour(no), "{no}");
+        }
+    }
+
+    #[test]
+    fn the_rollup_answers_only_what_it_holds() {
+        assert!(rollup_answers(&req(base())));
+        let with = |k: &str, v: Value| {
+            let mut b = base();
+            b[k] = v;
+            req(b)
+        };
+        // A filter or a group on one of its own columns is fine.
+        assert!(rollup_answers(&with("filters", json!([{"field": "kind", "value": "pageview"}, {"field": "hostname", "op": "in", "value": ["a", "b"]}]))));
+        assert!(rollup_answers(&with("dimensions", json!(["kind", "traffic_type", "hostname"]))));
+        assert!(rollup_answers(&with("timezone", json!("America/Mexico_City"))));
+        // Anything it does not hold goes to the raw events.
+        assert!(!rollup_answers(&with("metrics", json!(["pageviews", "revenue"]))));
+        assert!(!rollup_answers(&with("dimensions", json!(["country"]))));
+        assert!(!rollup_answers(&with("filters", json!([{"field": "prop:plan", "value": "pro"}]))));
+        assert!(!rollup_answers(&with("from", json!("2026-11-01 08:30"))));
+        assert!(!rollup_answers(&with("timezone", json!("Asia/Kolkata"))));
     }
 }

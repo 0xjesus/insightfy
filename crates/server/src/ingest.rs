@@ -28,7 +28,7 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use serde_json::{json, value::RawValue, Map, Value};
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::BTreeMap,
     net::SocketAddr,
     sync::Arc,
 };
@@ -36,9 +36,10 @@ use uuid::Uuid;
 
 pub struct App {
     pub cfg: Config,
-    pub sites: HashMap<Uuid, Website>,
-    pub api_keys: HashSet<String>,
+    pub registry: crate::registry::Registry,
     pub sessions: Sessions,
+    pub limiter: crate::limit::RateLimiter,
+    pub geo: Option<crate::geo::Geo>,
     pub writer: Writer,
     pub metrics: Arc<Metrics>,
     pub ch: crate::clickhouse::Ch,
@@ -107,6 +108,8 @@ pub struct Input {
     pub vitals: Vitals,
     pub ip: Option<String>,
     pub user_agent: Option<String>,
+    /// The token a previous response handed out, if the client kept it.
+    pub visit_token: String,
 }
 
 pub struct Reject {
@@ -122,7 +125,7 @@ impl Reject {
 }
 
 pub enum Outcome {
-    Stored { visitor: Uuid, visit: Uuid },
+    Stored { visitor: Uuid, visit: Uuid, token: String },
     /// Accepted but deliberately not stored (Do Not Track, dropped bot).
     Skipped,
     /// The queue to the writer is full.
@@ -139,6 +142,9 @@ pub struct Ctx {
     pub region: String,
     pub city: String,
     pub dnt: bool,
+    /// Sent back by trackers of the `{type, payload}` protocol in a header
+    /// named `x-<something>-cache`.
+    pub visit_token: String,
     pub authed: bool,
     pub now_ms: i64,
 }
@@ -167,7 +173,7 @@ impl Ctx {
         };
         let authed = header(headers, "authorization")
             .strip_prefix("Bearer ")
-            .is_some_and(|k| app.api_keys.contains(k.trim()));
+            .is_some_and(|k| app.registry.role(k).is_some());
         Ctx {
             endpoint,
             ip,
@@ -177,6 +183,12 @@ impl Ctx {
             region: first(&["x-vercel-ip-country-region", "cf-region-code", "x-region-code"]),
             city: first(&["x-vercel-ip-city", "cf-ipcity", "x-city"]),
             dnt: header(headers, "dnt") == "1",
+            visit_token: headers
+                .iter()
+                .find(|(name, _)| name.as_str().starts_with("x-") && name.as_str().ends_with("-cache"))
+                .and_then(|(_, v)| v.to_str().ok())
+                .unwrap_or("")
+                .to_string(),
             authed,
             now_ms: clock::now_ms(),
         }
@@ -214,6 +226,8 @@ struct EventRow<'a> {
     path: &'a str,
     #[serde(skip_serializing_if = "empty")]
     query: &'a str,
+    #[serde(skip_serializing_if = "empty")]
+    fragment: &'a str,
     #[serde(skip_serializing_if = "empty")]
     title: &'a str,
     #[serde(skip_serializing_if = "empty")]
@@ -433,7 +447,8 @@ impl Slot<'_> {
 pub fn process(app: &App, ctx: &Ctx, inp: Input, slot: &mut Slot) -> Result<Outcome, Reject> {
     // 1. Which site.
     let website: Uuid = inp.website.parse().map_err(|_| Reject::new("website", "website is not a valid id"))?;
-    let site = app.sites.get(&website).ok_or_else(|| Reject::new("website", "unknown website"))?;
+    let sites = app.registry.sites();
+    let site = sites.get(&website).ok_or_else(|| Reject::new("website", "unknown website"))?;
 
     // 2. Shape.
     let kind = inp.kind.as_str();
@@ -487,6 +502,13 @@ pub fn process(app: &App, ctx: &Ctx, inp: Input, slot: &mut Slot) -> Result<Outc
         return Ok(Outcome::Skipped);
     }
 
+    // Where from: what a proxy header says, or else the local database.
+    let located = if ctx.country.is_empty() { app.geo.as_ref().and_then(|g| g.locate(ip)) } else { None };
+    let (country, region, city) = match &located {
+        Some(p) => (p.country.as_str(), p.region.as_str(), p.city.as_str()),
+        None => (ctx.country.as_str(), ctx.region.as_str(), ctx.city.as_str()),
+    };
+
     let client = enrich::parse_ua(user_agent, &inp.screen);
     let campaign = enrich::campaign(&url.query);
     let referrer = enrich::split_url(&inp.referrer);
@@ -517,7 +539,9 @@ pub fn process(app: &App, ctx: &Ctx, inp: Input, slot: &mut Slot) -> Result<Outc
             _ => (inp.el.x, inp.el.y, 0, 0),
         }
     };
-    let resolved = app.sessions.resolve(visitor, ts_ms, ctx.now_ms, distinct_id);
+    let token = if inp.visit_token.is_empty() { ctx.visit_token.as_str() } else { inp.visit_token.as_str() };
+    let known = if token.is_empty() { None } else { app.sessions.read_token(token, &visitor) };
+    let resolved = app.sessions.resolve(visitor, ts_ms, ctx.now_ms, distinct_id, known);
 
     // 6. Queue.
     let now = clock::fmt_ts(ctx.now_ms);
@@ -536,6 +560,7 @@ pub fn process(app: &App, ctx: &Ctx, inp: Input, slot: &mut Slot) -> Result<Outc
         hostname: clip(&hostname, 255),
         path: clip(&url.path, 1000),
         query: clip(&url.query, 1000),
+        fragment: clip(&url.fragment, 500),
         title: clip(&inp.title, 500),
         referrer_domain: clip(referrer_domain, 255),
         referrer_path: clip(referrer_path, 1000),
@@ -551,9 +576,9 @@ pub fn process(app: &App, ctx: &Ctx, inp: Input, slot: &mut Slot) -> Result<Outc
         device: client.device,
         screen: clip(&inp.screen, 11),
         language: clip(&inp.language, 35),
-        country: clip(&ctx.country, 2),
-        region: clip(&ctx.region, 20),
-        city: clip(&ctx.city, 100),
+        country: clip(country, 2),
+        region: clip(region, 20),
+        city: clip(city, 100),
         traffic_type: traffic.kind,
         bot_reason: traffic.reason,
         el_tag: clip(&inp.el.tag, 20),
@@ -588,7 +613,17 @@ pub fn process(app: &App, ctx: &Ctx, inp: Input, slot: &mut Slot) -> Result<Outc
         }
     }
     Metrics::inc(&app.metrics.events_accepted);
-    Ok(Outcome::Stored { visitor, visit: resolved.visit })
+    let token = app.sessions.token(&visitor, &resolved.visit, ctx.now_ms);
+    Ok(Outcome::Stored { visitor, visit: resolved.visit, token })
+}
+
+/// Refuses a request whose address has used up its minute's allowance.
+fn over_limit(app: &App, ctx: &Ctx, events: usize) -> Option<Response> {
+    if ctx.authed || app.limiter.allow(&ctx.ip, events.max(1), ctx.now_ms) {
+        return None;
+    }
+    Metrics::inc(&app.metrics.rate_limited);
+    Some((StatusCode::TOO_MANY_REQUESTS, [(header::RETRY_AFTER, "30")], Json(json!({"error": "too many events from this address, slow down"}))).into_response())
 }
 
 fn busy() -> Response {
@@ -717,6 +752,9 @@ pub async fn send_single(
 ) -> Response {
     Metrics::inc(&app.metrics.requests);
     let ctx = Ctx::new(&app, "/api/send", &headers, peer);
+    if let Some(refused) = over_limit(&app, &ctx, 1) {
+        return refused;
+    }
     let parsed = serde_json::from_slice::<SendBody>(&body)
         .map_err(|e| Reject::new("parse", e.to_string()))
         .and_then(single_to_input);
@@ -729,10 +767,10 @@ pub async fn send_single(
     };
     let website = input.website.clone();
     match process(&app, &ctx, input, &mut Slot::Queue(&app.writer)) {
-        Ok(Outcome::Stored { visitor, visit }) => {
-            // Trackers of this protocol read `cache` and send it back; the
-            // ids are returned for whoever wants to correlate.
-            Json(json!({"cache": visit, "sessionId": visitor, "visitId": visit})).into_response()
+        Ok(Outcome::Stored { visitor, visit, token }) => {
+            // Trackers of this protocol read `cache` and send it back with
+            // the next request; it is the visit token.
+            Json(json!({"cache": token, "sessionId": visitor, "visitId": visit})).into_response()
         }
         Ok(Outcome::Skipped) => Json(json!({"skipped": true})).into_response(),
         Ok(Outcome::Busy) => busy(),
@@ -768,13 +806,16 @@ pub async fn send_many(
             return rejected(&reject);
         }
     };
+    if let Some(refused) = over_limit(&app, &ctx, items.len()) {
+        return refused;
+    }
     let Some(permits) = app.writer.reserve(items.len() * 2) else {
         Metrics::inc(&app.metrics.queue_full);
         return busy();
     };
     let mut slot = Slot::Reserved(permits);
     let mut processed = 0usize;
-    let mut cache: Option<Uuid> = None;
+    let mut cache: Option<String> = None;
     let mut errors: Vec<Value> = Vec::new();
     for (index, raw) in items.iter().enumerate() {
         let mut website = String::new();
@@ -786,9 +827,9 @@ pub async fn send_many(
                 process(&app, &ctx, input, &mut slot)
             });
         match result {
-            Ok(Outcome::Stored { visit, .. }) => {
+            Ok(Outcome::Stored { token, .. }) => {
                 processed += 1;
-                cache.get_or_insert(visit);
+                cache = Some(token);
             }
             Ok(Outcome::Skipped) | Ok(Outcome::Busy) => processed += 1,
             Err(reject) => {
@@ -821,6 +862,9 @@ struct Batch {
     /// The sender's clock when the batch left, in ms. With it the server
     /// places each event on its own clock, whatever the device's is set to.
     sent_at: Option<i64>,
+    /// The `visit_token` of the previous response, to continue that visit.
+    #[serde(default)]
+    visit_token: String,
     /// Kept as raw text and parsed one by one, so a malformed event is
     /// rejected (and stored as it arrived) without taking the batch with it.
     events: Vec<Box<RawValue>>,
@@ -891,6 +935,9 @@ pub async fn events_native(
     // All or nothing: room for every event (and its identity link) is taken
     // before the first one is processed, so a 503 means nothing was stored
     // and the sender can retry the batch as it is.
+    if let Some(refused) = over_limit(&app, &ctx, batch.events.len()) {
+        return refused;
+    }
     let Some(permits) = app.writer.reserve(batch.events.len() * 2) else {
         Metrics::inc(&app.metrics.queue_full);
         return busy();
@@ -898,7 +945,7 @@ pub async fn events_native(
     let mut slot = Slot::Reserved(permits);
     let (mut accepted, mut busy_count) = (0usize, 0usize);
     let mut failures: Vec<Value> = Vec::new();
-    let mut who: Option<(Uuid, Uuid)> = None;
+    let mut who: Option<(Uuid, Uuid, String)> = None;
     for (index, raw) in batch.events.iter().enumerate() {
         let pick = |own: String, shared: &str| if own.is_empty() { shared.to_string() } else { own };
         let result = serde_json::from_str::<NativeEvent>(raw.get())
@@ -924,6 +971,7 @@ pub async fn events_native(
                     language: pick(ev.language, &batch.language),
                     distinct_id: pick(ev.id, &batch.id),
                     anonymous_id: batch.anonymous_id.clone(),
+                    visit_token: batch.visit_token.clone(),
                     ts_ms: server_time(ev.ts, batch.sent_at, ctx.now_ms, ctx.authed),
                     props: ev.props,
                     el: ev.el.unwrap_or_default(),
@@ -935,9 +983,9 @@ pub async fn events_native(
                 }, &mut slot)
             });
         match result {
-            Ok(Outcome::Stored { visitor, visit }) => {
+            Ok(Outcome::Stored { visitor, visit, token }) => {
                 accepted += 1;
-                who = Some((visitor, visit));
+                who = Some((visitor, visit, token));
             }
             Ok(Outcome::Skipped) => {}
             Ok(Outcome::Busy) => busy_count += 1,
@@ -953,8 +1001,9 @@ pub async fn events_native(
     Json(json!({
         "accepted": accepted,
         "rejected": failures,
-        "visitor": who.map(|w| w.0),
-        "visit": who.map(|w| w.1),
+        "visitor": who.as_ref().map(|w| w.0),
+        "visit": who.as_ref().map(|w| w.1),
+        "visit_token": who.as_ref().map(|w| w.2.as_str()),
     }))
     .into_response()
 }

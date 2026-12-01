@@ -30,6 +30,7 @@ CREATE TABLE IF NOT EXISTS {db}.events
     hostname        LowCardinality(String),
     path            String,
     query           String,
+    fragment        String,
     title           String,
     referrer_domain String,
     referrer_path   String,
@@ -97,6 +98,9 @@ ALTER TABLE {db}.events ADD COLUMN IF NOT EXISTS view_w Int32 AFTER click_y
 ALTER TABLE {db}.events ADD COLUMN IF NOT EXISTS view_h Int32 AFTER view_w
 ;;
 
+ALTER TABLE {db}.events ADD COLUMN IF NOT EXISTS fragment String AFTER query
+;;
+
 -- Everything that was rejected, with the stage and the reason. Nothing is
 -- lost silently: a bad payload can be inspected, fixed and replayed.
 CREATE TABLE IF NOT EXISTS {db}.failed_events
@@ -125,6 +129,33 @@ CREATE TABLE IF NOT EXISTS {db}.identity_links
 )
 ENGINE = ReplacingMergeTree(linked_at)
 ORDER BY (website_id, visitor_id, distinct_id)
+;;
+
+-- Websites and API keys created through the admin API. The ones in the
+-- config file are not stored here. A row with deleted = 1 removes it.
+CREATE TABLE IF NOT EXISTS {db}.websites
+(
+    id         UUID,
+    name       String,
+    domains    Array(String),
+    deleted    UInt8,
+    updated_at DateTime64(3, 'UTC')
+)
+ENGINE = ReplacingMergeTree(updated_at)
+ORDER BY id
+;;
+
+-- Only the SHA-256 of a key is kept.
+CREATE TABLE IF NOT EXISTS {db}.api_keys
+(
+    key_hash   String,
+    name       String,
+    admin      UInt8,
+    deleted    UInt8,
+    updated_at DateTime64(3, 'UTC')
+)
+ENGINE = ReplacingMergeTree(updated_at)
+ORDER BY key_hash
 ;;
 
 -- Hourly rollup so the common dashboard numbers never scan raw events.
