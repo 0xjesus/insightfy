@@ -172,6 +172,7 @@ async fn run() -> Result<(), String> {
         limiter: limit::RateLimiter::new(cfg.ingest.rate_limit_per_minute),
         geo,
         clients: enrich::ClientCache::new(),
+        read_gate: tokio::sync::Semaphore::new(cfg.clickhouse.max_concurrent_queries.max(1)),
         writer,
         metrics,
         ch,

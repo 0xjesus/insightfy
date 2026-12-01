@@ -44,6 +44,8 @@ pub struct App {
     pub writer: Writer,
     pub metrics: Arc<Metrics>,
     pub ch: crate::clickhouse::Ch,
+    /// One permit per read query in flight to ClickHouse.
+    pub read_gate: tokio::sync::Semaphore,
 }
 
 pub const KINDS: &[&str] = &[

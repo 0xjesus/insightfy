@@ -16,7 +16,7 @@ Insightfy is a self-hosted web and product analytics backend: one Rust binary th
 | ClickHouse outages | A batch that fails three retries is written to the spool directory and replayed every 15 seconds. Each batch carries a deduplication token, so a replay does not store rows twice. |
 | Rate limit | Each address may send `ingest.rate_limit_per_minute` events a minute (3,000 by default); beyond it the answer is `429`. Requests with an API key are not limited. |
 | Backpressure | The queue between the handlers and the writer is bounded (`queue_capacity`). When it is full the endpoints answer `503` with `Retry-After`. A batch is admitted whole or not at all, so a `503` can be retried without storing events twice. |
-| Queries | `POST /v1/query` (metrics by dimensions, filters, time granularity) and seven reports: overview, funnel, frustration, intent, heatmap, the list of recordings and one recording. Values from the caller travel to ClickHouse as bound parameters. A query the hourly rollup can answer is read from it instead of scanning the events. |
+| Queries | `POST /v1/query` (metrics by dimensions, filters, time granularity) and twelve reports: overview, funnel, retention, journeys, entry and exit pages, errors, raw rows, frustration, intent, heatmap, the list of recordings and one recording. Values from the caller travel to ClickHouse as bound parameters. A query the hourly rollup can answer is read from it instead of scanning the events. |
 | Administration | Websites and API keys can be added and removed through the admin API while the server runs; every instance picks the change up within 10 seconds. |
 | Operations | `GET /health`, `GET /metrics` (Prometheus text format), graceful shutdown that flushes the queue. |
 
@@ -206,6 +206,7 @@ Websites and keys defined in the config file cannot be changed through the API.
 | `clickhouse.url` | port `8123` on the loopback address | ClickHouse HTTP interface. Env: `INSIGHTFY_CLICKHOUSE_URL`. |
 | `clickhouse.database` | `insightfy` | Created on startup. Env: `INSIGHTFY_CLICKHOUSE_DATABASE`. |
 | `clickhouse.user`, `clickhouse.password` | `default`, empty | Env: `INSIGHTFY_CLICKHOUSE_USER`, `INSIGHTFY_CLICKHOUSE_PASSWORD`. |
+| `clickhouse.max_concurrent_queries` | `8` | Read queries sent to ClickHouse at once. The rest wait their turn, so a page that asks for many numbers at the same time gets all of them. Keep it under ClickHouse's own `max_concurrent_queries`. |
 | `ingest.batch_max_rows` | `50000` | Flush a batch at this many rows. |
 | `ingest.batch_max_bytes` | `33554432` | Flush a batch at this many bytes. |
 | `ingest.flush_interval_ms` | `500` | Flush whatever is buffered this often. |

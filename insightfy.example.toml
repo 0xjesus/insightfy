@@ -20,6 +20,7 @@ admin_keys = []
 database = "insightfy"
 user = "insightfy"
 password = ""
+max_concurrent_queries = 8   # read queries in flight at once; the rest wait
 
 [ingest]
 batch_max_rows = 50000       # flush at this many rows…

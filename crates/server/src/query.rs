@@ -511,6 +511,9 @@ fn invalid(e: Bad) -> Response {
 }
 
 async fn run(app: &App, sql: String, params: Vec<(String, String)>) -> Result<Value, Response> {
+    // Queries wait here for a free slot rather than pile onto ClickHouse.
+    // The semaphore is never closed, so the permit is always granted.
+    let _slot = app.read_gate.acquire().await;
     app.ch.query(&sql, &params).await.map_err(|e| {
         tracing::warn!(error = %e, "query failed");
         (StatusCode::BAD_GATEWAY, Json(json!({"error": e}))).into_response()

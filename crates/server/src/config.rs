@@ -36,11 +36,16 @@ pub struct Clickhouse {
     pub user: String,
     #[serde(default)]
     pub password: String,
+    /// Read queries sent to ClickHouse at once. The rest wait their turn:
+    /// a page that asks for seventy numbers at the same time gets all of
+    /// them, a little later, instead of errors past ClickHouse's own limit.
+    #[serde(default = "d_ch_queries")]
+    pub max_concurrent_queries: usize,
 }
 
 impl Default for Clickhouse {
     fn default() -> Self {
-        Self { url: d_ch_url(), database: d_ch_db(), user: d_ch_user(), password: String::new() }
+        Self { url: d_ch_url(), database: d_ch_db(), user: d_ch_user(), password: String::new(), max_concurrent_queries: d_ch_queries() }
     }
 }
 
@@ -126,6 +131,7 @@ fn d_batch_rows() -> usize { 50_000 }
 fn d_batch_bytes() -> usize { 32 * 1024 * 1024 }
 fn d_flush_ms() -> u64 { 500 }
 fn d_flushes() -> usize { 4 }
+fn d_ch_queries() -> usize { 8 }
 fn d_queue() -> usize { 500_000 }
 fn d_spool() -> PathBuf { PathBuf::from("./spool") }
 fn d_visit_timeout() -> i64 { 1800 }
