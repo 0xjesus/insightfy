@@ -64,26 +64,35 @@
   }
 
   // ── engagement: time actually looking at the page, deepest scroll ───────
-  var activeSince = 0, activeMs = 0, maxScroll = 0, pageUrl = currentUrl();
+  var activeSince = 0, activeMs = 0, deepest = 0, scrollTimer = 0, pageUrl = currentUrl();
 
   function isActive() { return d.visibilityState === 'visible' && d.hasFocus(); }
   function resume() { if (!activeSince && isActive()) activeSince = Date.now(); }
   function pause() { if (activeSince) { activeMs += Date.now() - activeSince; activeSince = 0; } }
 
-  function measureScroll() {
+  // How far down the person got, in pixels. Asking the browser where the
+  // page is scrolled makes it lay the page out, so it is asked at most four
+  // times a second, only after a scroll, and never while the page loads.
+  function onScroll() {
+    if (scrollTimer) return;
+    scrollTimer = setTimeout(function () {
+      scrollTimer = 0;
+      deepest = Math.max(deepest, (w.scrollY || 0) + w.innerHeight);
+    }, 250);
+  }
+  function scrollPct() {
     var doc = d.documentElement;
     var height = Math.max(doc.scrollHeight, d.body ? d.body.scrollHeight : 0);
-    if (!height) return;
-    var pct = Math.round(((w.scrollY || doc.scrollTop) + w.innerHeight) / height * 100);
-    if (pct > maxScroll) maxScroll = Math.min(pct, 100);
+    if (!height) return 0;
+    var seen = Math.max(deepest, (w.scrollY || 0) + w.innerHeight);
+    return Math.min(100, Math.round(seen / height * 100));
   }
 
   // Sends what accumulated since the last report, so the parts add up.
   function reportEngagement() {
     pause();
-    measureScroll();
     if (activeMs >= 1000) {
-      push({ kind: 'engagement', url: pageUrl, active_ms: activeMs, scroll_pct: maxScroll });
+      push({ kind: 'engagement', url: pageUrl, active_ms: activeMs, scroll_pct: scrollPct() });
       activeMs = 0;
     }
     resume();
@@ -95,10 +104,9 @@
     var url = currentUrl();
     if (url === lastUrl) return;
     var referrer = lastUrl ? location.origin + lastUrl : d.referrer;
-    if (lastUrl) { reportEngagement(); maxScroll = 0; }
+    if (lastUrl) { reportEngagement(); deepest = 0; }
     lastUrl = pageUrl = url;
     push({ kind: 'pageview', url: url, referrer: referrer, title: d.title });
-    measureScroll();
   }
 
   ['pushState', 'replaceState'].forEach(function (name) {
@@ -337,7 +345,7 @@
 
   d.addEventListener('click', onClick, true);
   ['pointerdown', 'keydown', 'wheel', 'touchstart'].forEach(function (name) { w.addEventListener(name, touched, { capture: true, passive: true }); });
-  w.addEventListener('scroll', measureScroll, { passive: true });
+  w.addEventListener('scroll', onScroll, { passive: true });
   w.addEventListener('focus', resume);
   w.addEventListener('blur', pause);
   d.addEventListener('visibilitychange', function () { if (d.visibilityState === 'hidden') leave(); else resume(); });
