@@ -32,7 +32,7 @@ cargo build --release
 ./target/release/insightfy                   # reads ./insightfy.toml, listens on port 7225
 ```
 
-Insightfy creates its database and tables on startup. Put the same ClickHouse password in `insightfy.toml`. The compose file mounts [clickhouse/lean.xml](clickhouse/lean.xml), which switches off most of ClickHouse's self-diagnostic tables; on a small server they cost more CPU than the events.
+Insightfy creates its database and tables on startup. Put the same ClickHouse password in `insightfy.toml`. The compose file mounts [clickhouse/lean.xml](clickhouse/lean.xml), which switches off most of ClickHouse's self-diagnostic tables; on a small server they cost more CPU than the events. For a server with little memory, [clickhouse/small.xml](clickhouse/small.xml) and [clickhouse/small-users.xml](clickhouse/small-users.xml) keep ClickHouse under about 1 GB; mount the first in `config.d` and the second in `users.d`. With them ClickHouse idles at about 110 MB.
 
 Add the tracker to the site:
 

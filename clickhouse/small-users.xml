@@ -1,0 +1,9 @@
+<!-- Goes with small.xml: what one query may use on a small server. -->
+<clickhouse>
+    <profiles>
+        <default>
+            <max_threads>2</max_threads>
+            <max_memory_usage>600000000</max_memory_usage>
+        </default>
+    </profiles>
+</clickhouse>

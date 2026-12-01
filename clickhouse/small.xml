@@ -1,0 +1,23 @@
+<!-- For a server with little memory (2 cores, 4 GB, shared with other
+     services): ClickHouse stays under about 1 GB. Mount it next to lean.xml
+     in /etc/clickhouse-server/config.d/, and small-users.xml in
+     /etc/clickhouse-server/users.d/. -->
+<clickhouse>
+    <max_server_memory_usage>900000000</max_server_memory_usage>
+    <mark_cache_size>134217728</mark_cache_size>
+    <index_mark_cache_size>67108864</index_mark_cache_size>
+    <uncompressed_cache_size>0</uncompressed_cache_size>
+    <max_concurrent_queries>20</max_concurrent_queries>
+    <background_pool_size>2</background_pool_size>
+    <background_schedule_pool_size>4</background_schedule_pool_size>
+    <background_common_pool_size>2</background_common_pool_size>
+    <background_move_pool_size>1</background_move_pool_size>
+    <background_fetches_pool_size>1</background_fetches_pool_size>
+    <merge_tree>
+        <!-- With the pool at 2 the default of 8 free threads is never met
+             and nothing would merge. -->
+        <number_of_free_entries_in_pool_to_execute_mutation>1</number_of_free_entries_in_pool_to_execute_mutation>
+        <number_of_free_entries_in_pool_to_lower_max_size_of_merge>1</number_of_free_entries_in_pool_to_lower_max_size_of_merge>
+        <number_of_free_entries_in_pool_to_execute_optimize_entire_partition>1</number_of_free_entries_in_pool_to_execute_optimize_entire_partition>
+    </merge_tree>
+</clickhouse>
