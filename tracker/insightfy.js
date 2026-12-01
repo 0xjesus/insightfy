@@ -178,8 +178,10 @@
   // itself, nothing loads, and the page does not move.
   //
   // "By itself" matters: a page with animations changes hundreds of times a
-  // second on its own. So while nobody is touching the page the tracker
-  // notes what changes unprompted. Each change counts for the element and
+  // second on its own. So once the person has touched the page for the
+  // first time, and while they are not touching it, the tracker notes what
+  // changes unprompted. Before that first touch it observes nothing: a
+  // visitor who only looks costs no work. Each change counts for the element and
   // for its parent, because a carousel changes a different child every few
   // seconds and it is the container that gives the pattern away. Three
   // unprompted changes make an element, or the children of a container,
@@ -191,7 +193,11 @@
   var unprompted = w.WeakMap ? new WeakMap() : null;
   var lastInput = 0, deadLeft = 5, watching = false;
 
-  function touched() { lastInput = Date.now(); }
+  var ambient = false;
+  function touched() {
+    lastInput = Date.now();
+    if (!ambient) { ambient = true; watchAmbient(); }
+  }
   function quiet() { return Date.now() - lastInput > 1500; }
   // <body> and <html> are everyone's ancestors: they never carry noise.
   function carrier(n) { return n && n.nodeType === 1 && n !== d.body && n !== d.documentElement; }
@@ -212,6 +218,8 @@
       if (!quiet() || d.visibilityState !== 'visible') return;
       for (var i = 0; i < list.length; i++) {
         var target = list[i].target;
+        // Already known to be noisy, itself and through its parent: nothing to add.
+        if (unprompted.get(target) >= 3 && unprompted.get(target.parentNode) >= 3) continue;
         if (target.nodeType === 1) bump(target);
         bump(target.parentNode);
       }
@@ -329,7 +337,6 @@
 
   d.addEventListener('click', onClick, true);
   ['pointerdown', 'keydown', 'wheel', 'touchstart'].forEach(function (name) { w.addEventListener(name, touched, { capture: true, passive: true }); });
-  watchAmbient();
   w.addEventListener('scroll', measureScroll, { passive: true });
   w.addEventListener('focus', resume);
   w.addEventListener('blur', pause);
