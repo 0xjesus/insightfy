@@ -164,7 +164,11 @@ pub fn parse_ua(ua: &str, screen: &str) -> Client {
     };
 
     let width = screen.split(['x', 'X']).next().and_then(|w| w.trim().parse::<u32>().ok());
-    let device = if has("iPad") || (has("Android") && !has("Mobile")) || has("Tablet") {
+    // Android without "Mobile" is how a tablet's browser announces itself.
+    // An app often sends a plain Android user agent from a phone, so a
+    // screen narrower than a tablet's (600 points) settles it.
+    let narrow = width.is_some_and(|w| w < 600);
+    let device = if has("iPad") || (has("Android") && !has("Mobile") && !narrow) || has("Tablet") {
         "tablet"
     } else if has("Mobi") || has("iPhone") || has("iPod") || has("Android") {
         "mobile"
@@ -360,6 +364,11 @@ mod tests {
     #[test]
     fn browser_os_and_device() {
         assert_eq!(parse_ua(CHROME_WIN, "1920x1080"), Client { browser: "chrome", os: "Windows", device: "desktop" });
+        // A phone app with a plain Android user agent is a phone, a tablet is a tablet.
+        let app = "Mozilla/5.0 (Linux; Android 14; SM-A515F) ExampleApp/1.0.10";
+        assert_eq!(parse_ua(app, "412x915").device, "mobile");
+        assert_eq!(parse_ua(app, "800x1280").device, "tablet");
+        assert_eq!(parse_ua(app, "").device, "tablet");
         assert_eq!(parse_ua(CHROME_WIN, "1366x768"), Client { browser: "chrome", os: "Windows", device: "laptop" });
         assert_eq!(parse_ua(SAFARI_IOS, "390x844"), Client { browser: "safari", os: "iOS", device: "mobile" });
         assert_eq!(parse_ua(INSTAGRAM, "390x844").browser, "instagram");
