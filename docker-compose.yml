@@ -1,0 +1,27 @@
+# ClickHouse for Insightfy. `docker compose up -d` and point insightfy.toml at it.
+# CLICKHOUSE_BIND is the address ClickHouse's port is published on. Use the
+# loopback address unless Insightfy runs on another host: put Insightfy, not
+# ClickHouse, on the network.
+services:
+  clickhouse:
+    image: clickhouse/clickhouse-server:${CLICKHOUSE_TAG:-latest}
+    restart: unless-stopped
+    ports:
+      - "${CLICKHOUSE_BIND:?set CLICKHOUSE_BIND in .env, see compose.env.example}:${CLICKHOUSE_PORT:-8123}:8123"
+    environment:
+      CLICKHOUSE_USER: insightfy
+      CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD:?set CLICKHOUSE_PASSWORD in .env}
+      CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: "1"
+    volumes:
+      - clickhouse-data:/var/lib/clickhouse
+      - ./clickhouse/lean.xml:/etc/clickhouse-server/config.d/lean.xml:ro
+    ulimits:
+      nofile: { soft: 262144, hard: 262144 }
+    healthcheck:
+      test: ["CMD", "clickhouse-client", "--user", "insightfy", "--password", "${CLICKHOUSE_PASSWORD}", "--query", "SELECT 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+volumes:
+  clickhouse-data:

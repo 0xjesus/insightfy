@@ -1,0 +1,20 @@
+<!-- ClickHouse writes a dozen diagnostic tables about itself by default.
+     On a small analytics server they cost more CPU than the events do.
+     query_log and part_log stay: they are the ones worth having. -->
+<clickhouse>
+    <text_log remove="1"/>
+    <trace_log remove="1"/>
+    <metric_log remove="1"/>
+    <asynchronous_metric_log remove="1"/>
+    <processors_profile_log remove="1"/>
+    <query_thread_log remove="1"/>
+    <query_views_log remove="1"/>
+    <query_metric_log remove="1"/>
+    <latency_log remove="1"/>
+    <error_log remove="1"/>
+    <session_log remove="1"/>
+    <opentelemetry_span_log remove="1"/>
+    <asynchronous_insert_log remove="1"/>
+    <blob_storage_log remove="1"/>
+    <backup_log remove="1"/>
+</clickhouse>

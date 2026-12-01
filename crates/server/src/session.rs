@@ -1,0 +1,177 @@
+//! Who is this, without a cookie.
+//!
+//! A visitor is a keyed hash of site + address + user agent + the current
+//! month: stable for a month, impossible to reverse, and it rotates on its
+//! own. The address itself is never stored. A visit groups that visitor's
+//! events until 30 minutes pass without one.
+
+use crate::clock;
+use dashmap::DashMap;
+use sha2::{Digest, Sha256};
+use uuid::Uuid;
+
+struct Visit {
+    id: Uuid,
+    last_seen_ms: i64,
+    /// The last person this visitor was linked to, so the link row is
+    /// written once and not on every event.
+    linked: Option<Box<str>>,
+}
+
+pub struct Resolved {
+    pub visit: Uuid,
+    /// True when the caller should write an identity link for `distinct_id`.
+    pub new_link: bool,
+}
+
+pub struct Sessions {
+    visits: DashMap<Uuid, Visit>,
+    timeout_ms: i64,
+    secret: Vec<u8>,
+}
+
+/// Events dated this far from the clock are backfill; their visit is derived
+/// from the timestamp instead of from live state.
+const LIVE_WINDOW_MS: i64 = 5 * 60 * 1000;
+
+fn uuid_from(hash: &[u8]) -> Uuid {
+    let mut b = [0u8; 16];
+    b.copy_from_slice(&hash[..16]);
+    // Mark as a custom (version 8) UUID so it is a valid one.
+    b[6] = (b[6] & 0x0f) | 0x80;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    Uuid::from_bytes(b)
+}
+
+impl Sessions {
+    pub fn new(secret: &str, timeout_secs: i64) -> Self {
+        Self { visits: DashMap::with_capacity(4096), timeout_ms: timeout_secs * 1000, secret: secret.as_bytes().to_vec() }
+    }
+
+    pub fn visitor(&self, website: &Uuid, ip: &str, user_agent: &str, ts_ms: i64) -> Uuid {
+        let mut h = Sha256::new();
+        h.update(&self.secret);
+        h.update(website.as_bytes());
+        h.update(clock::month_index(ts_ms).to_le_bytes());
+        h.update((ip.len() as u32).to_le_bytes());
+        h.update(ip.as_bytes());
+        h.update(user_agent.as_bytes());
+        uuid_from(&h.finalize())
+    }
+
+    fn derived_visit(&self, visitor: &Uuid, bucket: i64) -> Uuid {
+        let mut h = Sha256::new();
+        h.update(&self.secret);
+        h.update(visitor.as_bytes());
+        h.update(bucket.to_le_bytes());
+        uuid_from(&h.finalize())
+    }
+
+    pub fn resolve(&self, visitor: Uuid, ts_ms: i64, now_ms: i64, distinct_id: &str) -> Resolved {
+        if (ts_ms - now_ms).abs() > LIVE_WINDOW_MS {
+            return Resolved {
+                visit: self.derived_visit(&visitor, ts_ms.div_euclid(self.timeout_ms)),
+                new_link: !distinct_id.is_empty(),
+            };
+        }
+        let mut entry = self.visits.entry(visitor).or_insert_with(|| Visit {
+            id: self.derived_visit(&visitor, now_ms),
+            last_seen_ms: now_ms,
+            linked: None,
+        });
+        if now_ms - entry.last_seen_ms > self.timeout_ms {
+            entry.id = self.derived_visit(&visitor, now_ms);
+        }
+        entry.last_seen_ms = now_ms;
+        let new_link = !distinct_id.is_empty() && entry.linked.as_deref() != Some(distinct_id);
+        if new_link {
+            entry.linked = Some(distinct_id.into());
+        }
+        Resolved { visit: entry.id, new_link }
+    }
+
+    /// Forgets visits that have timed out. Called on a timer.
+    pub fn evict(&self, now_ms: i64) {
+        self.visits.retain(|_, v| now_ms - v.last_seen_ms <= self.timeout_ms);
+    }
+
+    pub fn live(&self) -> usize {
+        self.visits.len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SITE: Uuid = Uuid::from_u128(0x11111111_2222_4333_8444_555555555555);
+    /// 2026-11-14, mid-month so that a day later is still the same month.
+    const T0: i64 = 1_794_700_000_000;
+
+    fn sessions() -> Sessions {
+        Sessions::new("0123456789abcdef0123456789abcdef", 1800)
+    }
+
+    #[test]
+    fn same_person_same_month_is_one_visitor() {
+        let s = sessions();
+        let a = s.visitor(&SITE, "203.0.113.7", "UA", T0);
+        assert_eq!(a, s.visitor(&SITE, "203.0.113.7", "UA", T0 + 86_400_000));
+        assert_ne!(a, s.visitor(&SITE, "203.0.113.8", "UA", T0));
+        assert_ne!(a, s.visitor(&SITE, "203.0.113.7", "UA2", T0));
+        assert_ne!(a, s.visitor(&Uuid::from_u128(1), "203.0.113.7", "UA", T0));
+        // A different month gives a different, unlinkable id.
+        assert_ne!(a, s.visitor(&SITE, "203.0.113.7", "UA", T0 + 40 * 86_400_000));
+    }
+
+    #[test]
+    fn a_different_secret_gives_different_visitors() {
+        let other = Sessions::new("ffffffffffffffffffffffffffffffff", 1800);
+        assert_ne!(sessions().visitor(&SITE, "1.2.3.4", "UA", T0), other.visitor(&SITE, "1.2.3.4", "UA", T0));
+    }
+
+    #[test]
+    fn a_visit_ends_after_thirty_idle_minutes() {
+        let s = sessions();
+        let v = s.visitor(&SITE, "1.2.3.4", "UA", T0);
+        let first = s.resolve(v, T0, T0, "").visit;
+        // 29 minutes later, then another 29: still the same visit.
+        assert_eq!(first, s.resolve(v, T0 + 29 * 60_000, T0 + 29 * 60_000, "").visit);
+        assert_eq!(first, s.resolve(v, T0 + 58 * 60_000, T0 + 58 * 60_000, "").visit);
+        // 31 idle minutes: a new one.
+        let later = T0 + 89 * 60_000 + 1;
+        assert_ne!(first, s.resolve(v, later, later, "").visit);
+    }
+
+    #[test]
+    fn the_identity_link_is_requested_once_per_person() {
+        let s = sessions();
+        let v = s.visitor(&SITE, "1.2.3.4", "UA", T0);
+        assert!(!s.resolve(v, T0, T0, "").new_link);
+        assert!(s.resolve(v, T0, T0, "user-1").new_link);
+        assert!(!s.resolve(v, T0, T0, "user-1").new_link);
+        assert!(s.resolve(v, T0, T0, "user-2").new_link);
+    }
+
+    #[test]
+    fn backfilled_events_get_a_stable_visit_from_their_timestamp() {
+        let s = sessions();
+        let v = s.visitor(&SITE, "1.2.3.4", "UA", T0);
+        let old = T0 - 30 * 86_400_000;
+        let a = s.resolve(v, old, T0, "").visit;
+        assert_eq!(a, s.resolve(v, old + 60_000, T0, "").visit);
+        assert_ne!(a, s.resolve(v, old + 2 * 3_600_000, T0, "").visit);
+        assert_eq!(s.live(), 0, "backfill must not touch live state");
+    }
+
+    #[test]
+    fn evict_forgets_only_expired_visits() {
+        let s = sessions();
+        let a = s.visitor(&SITE, "1.1.1.1", "UA", T0);
+        let b = s.visitor(&SITE, "2.2.2.2", "UA", T0);
+        s.resolve(a, T0, T0, "");
+        s.resolve(b, T0 + 20 * 60_000, T0 + 20 * 60_000, "");
+        s.evict(T0 + 31 * 60_000);
+        assert_eq!(s.live(), 1);
+    }
+}

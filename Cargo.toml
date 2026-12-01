@@ -1,0 +1,16 @@
+[workspace]
+resolver = "2"
+members = ["crates/server", "crates/bench"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/0xjesus/insightfy"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true

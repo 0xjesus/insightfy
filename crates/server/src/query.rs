@@ -1,0 +1,517 @@
+//! The read side. There is no dashboard: a client's own frontend asks for
+//! numbers here and draws them however it wants.
+//!
+//! `/v1/query` is the general form (metrics × dimensions × filters × time).
+//! `/v1/reports/*` are the questions that are not a plain aggregation.
+//!
+//! Names of metrics, dimensions and operators come from fixed tables; every
+//! value supplied by the caller travels to ClickHouse as a bound parameter.
+
+use crate::ingest::App;
+use axum::{
+    extract::State,
+    http::{HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
+    Json,
+};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::sync::Arc;
+use uuid::Uuid;
+
+const METRICS: &[(&str, &str)] = &[
+    ("events", "count()"),
+    ("visitors", "uniq(visitor_id)"),
+    ("visits", "uniq(visit_id)"),
+    ("people", "uniqIf(distinct_id, distinct_id != '')"),
+    ("pageviews", "countIf(kind = 'pageview')"),
+    ("custom_events", "countIf(kind = 'custom')"),
+    ("clicks", "countIf(kind = 'click')"),
+    ("rage_clicks", "countIf(kind = 'rage_click')"),
+    ("dead_clicks", "countIf(kind = 'dead_click')"),
+    ("errors", "countIf(kind = 'error')"),
+    ("active_seconds", "round(sum(active_ms) / 1000, 1)"),
+    ("avg_active_seconds", "round(avgIf(active_ms, kind = 'engagement') / 1000, 1)"),
+    ("avg_scroll_pct", "round(avgIf(scroll_pct, kind = 'engagement'), 1)"),
+    ("revenue", "sum(revenue)"),
+    ("lcp_p75", "round(quantileIf(0.75)(lcp, lcp IS NOT NULL), 1)"),
+    ("inp_p75", "round(quantileIf(0.75)(inp, inp IS NOT NULL), 1)"),
+    ("cls_p75", "round(quantileIf(0.75)(cls, cls IS NOT NULL), 4)"),
+    ("fcp_p75", "round(quantileIf(0.75)(fcp, fcp IS NOT NULL), 1)"),
+    ("ttfb_p75", "round(quantileIf(0.75)(ttfb, ttfb IS NOT NULL), 1)"),
+];
+
+const DIMENSIONS: &[&str] = &[
+    "kind", "name", "tag", "source", "hostname", "path", "query", "title", "referrer_domain",
+    "referrer_path", "utm_source", "utm_medium", "utm_campaign", "utm_content", "utm_term",
+    "click_id_type", "browser", "os", "device", "screen", "language", "country", "region", "city",
+    "traffic_type", "bot_reason", "el_tag", "el_text", "el_selector", "el_href", "currency",
+    "distinct_id",
+];
+
+const NUMERIC: &[&str] = &["active_ms", "scroll_pct", "revenue", "click_x", "click_y", "lcp", "inp", "cls", "fcp", "ttfb"];
+
+#[derive(Debug)]
+pub struct Bad(pub String);
+
+fn bad(msg: impl Into<String>) -> Bad {
+    Bad(msg.into())
+}
+
+#[derive(Default)]
+struct Params(Vec<(String, String)>);
+
+impl Params {
+    /// Binds a value and returns its placeholder, e.g. `{p3:String}`.
+    fn bind(&mut self, ty: &str, value: impl Into<String>) -> String {
+        let name = format!("p{}", self.0.len());
+        self.0.push((name.clone(), value.into()));
+        format!("{{{name}:{ty}}}")
+    }
+}
+
+/// A column a caller may group or filter by: a fixed column, or a custom
+/// property written `prop:<key>` (string) / `num:<key>` (number).
+fn column(field: &str, params: &mut Params) -> Result<(String, bool), Bad> {
+    if DIMENSIONS.contains(&field) {
+        return Ok((field.to_string(), false));
+    }
+    if NUMERIC.contains(&field) {
+        return Ok((field.to_string(), true));
+    }
+    if let Some(key) = field.strip_prefix("prop:").filter(|k| !k.is_empty()) {
+        return Ok((format!("props_s[{}]", params.bind("String", key)), false));
+    }
+    if let Some(key) = field.strip_prefix("num:").filter(|k| !k.is_empty()) {
+        return Ok((format!("props_n[{}]", params.bind("String", key)), true));
+    }
+    Err(bad(format!("unknown field `{field}`")))
+}
+
+#[derive(Deserialize)]
+pub struct Filter {
+    field: String,
+    #[serde(default = "eq")]
+    op: String,
+    value: Value,
+}
+
+fn eq() -> String {
+    "eq".into()
+}
+
+fn scalar(v: &Value) -> Result<String, Bad> {
+    match v {
+        Value::String(s) => Ok(s.clone()),
+        Value::Number(n) => Ok(n.to_string()),
+        Value::Bool(b) => Ok(b.to_string()),
+        _ => Err(bad("a filter value must be a string, a number or a boolean")),
+    }
+}
+
+fn filter_sql(f: &Filter, params: &mut Params) -> Result<String, Bad> {
+    let (col, numeric) = column(&f.field, params)?;
+    let ty = if numeric { "Float64" } else { "String" };
+    let one = |params: &mut Params, v: &Value| -> Result<String, Bad> { Ok(params.bind(ty, scalar(v)?)) };
+    Ok(match (f.op.as_str(), numeric) {
+        ("eq", _) => format!("{col} = {}", one(params, &f.value)?),
+        ("neq", _) => format!("{col} != {}", one(params, &f.value)?),
+        ("in" | "not_in", _) => {
+            let list = f.value.as_array().filter(|a| !a.is_empty() && a.len() <= 200).ok_or_else(|| bad("`in` needs a list of 1 to 200 values"))?;
+            let parts = list.iter().map(|v| Ok(format!("{col} = {}", one(params, v)?))).collect::<Result<Vec<_>, Bad>>()?;
+            let any = format!("({})", parts.join(" OR "));
+            if f.op == "in" { any } else { format!("NOT {any}") }
+        }
+        ("contains", false) => format!("positionCaseInsensitiveUTF8({col}, {}) > 0", one(params, &f.value)?),
+        ("starts_with", false) => format!("startsWith({col}, {})", one(params, &f.value)?),
+        ("gt", true) => format!("{col} > {}", one(params, &f.value)?),
+        ("gte", true) => format!("{col} >= {}", one(params, &f.value)?),
+        ("lt", true) => format!("{col} < {}", one(params, &f.value)?),
+        ("lte", true) => format!("{col} <= {}", one(params, &f.value)?),
+        (op, _) => return Err(bad(format!("operator `{op}` does not apply to `{}`", f.field))),
+    })
+}
+
+/// The part every query shares: one site, a time range, humans only unless
+/// asked otherwise, plus the caller's filters.
+#[derive(Deserialize)]
+pub struct Scope {
+    website: Uuid,
+    /// `YYYY-MM-DD` or `YYYY-MM-DD hh:mm:ss`, read in `timezone`. `to` is exclusive.
+    from: String,
+    to: String,
+    #[serde(default = "utc")]
+    timezone: String,
+    #[serde(default)]
+    filters: Vec<Filter>,
+    #[serde(default)]
+    include_bots: bool,
+}
+
+fn utc() -> String {
+    "UTC".into()
+}
+
+struct Built {
+    conditions: String,
+    tz: String,
+}
+
+fn scope_sql(app: &App, scope: &Scope, params: &mut Params) -> Result<Built, Bad> {
+    if !app.sites.contains_key(&scope.website) {
+        return Err(bad("unknown website"));
+    }
+    let tz = params.bind("String", scope.timezone.as_str());
+    let mut conditions = vec![
+        format!("website_id = {}", params.bind("UUID", scope.website.to_string())),
+        format!("ts >= parseDateTimeBestEffort({}, {tz})", params.bind("String", scope.from.as_str())),
+        format!("ts < parseDateTimeBestEffort({}, {tz})", params.bind("String", scope.to.as_str())),
+    ];
+    if !scope.include_bots {
+        conditions.push("traffic_type = 'human'".into());
+    }
+    for f in &scope.filters {
+        conditions.push(filter_sql(f, params)?);
+    }
+    Ok(Built { conditions: conditions.join(" AND "), tz })
+}
+
+// ───────────────────────────── /v1/query ─────────────────────────────
+
+#[derive(Deserialize)]
+pub struct QueryReq {
+    #[serde(flatten)]
+    scope: Scope,
+    metrics: Vec<String>,
+    #[serde(default)]
+    dimensions: Vec<String>,
+    /// hour | day | week | month. Adds a leading time column `t`.
+    granularity: Option<String>,
+    order_by: Option<String>,
+    #[serde(default)]
+    ascending: bool,
+    limit: Option<u32>,
+}
+
+pub fn build_query(app: &App, req: &QueryReq) -> Result<(String, Vec<(String, String)>), Bad> {
+    let mut params = Params::default();
+    let built = scope_sql(app, &req.scope, &mut params)?;
+    if req.metrics.is_empty() {
+        return Err(bad("at least one metric is required"));
+    }
+
+    let mut select: Vec<String> = Vec::new();
+    let mut group: Vec<String> = Vec::new();
+    let mut names: Vec<String> = Vec::new();
+    if let Some(g) = &req.granularity {
+        let unit = match g.as_str() {
+            "hour" => "toStartOfHour",
+            "day" => "toStartOfDay",
+            "week" => "toStartOfWeek",
+            "month" => "toStartOfMonth",
+            other => return Err(bad(format!("unknown granularity `{other}`"))),
+        };
+        // Weeks start on Monday (mode 1).
+        let week_mode = if g == "week" { ", 1" } else { "" };
+        select.push(format!("toString({unit}(toTimeZone(ts, {}){week_mode})) AS t", built.tz));
+        group.push("t".into());
+        names.push("t".into());
+    }
+    for (i, d) in req.dimensions.iter().enumerate() {
+        let (col, _) = column(d, &mut params)?;
+        let alias = format!("d{i}");
+        select.push(format!("{col} AS {alias}"));
+        group.push(alias.clone());
+        names.push(alias);
+    }
+    for m in &req.metrics {
+        let expr = METRICS.iter().find(|(name, _)| name == m).map(|(_, e)| *e).ok_or_else(|| bad(format!("unknown metric `{m}`")))?;
+        select.push(format!("{expr} AS {m}"));
+        names.push(m.clone());
+    }
+
+    let order = match &req.order_by {
+        Some(o) if names.contains(o) || req.dimensions.contains(o) => {
+            let col = req.dimensions.iter().position(|d| d == o).map(|i| format!("d{i}")).unwrap_or_else(|| o.clone());
+            format!("{col} {}", if req.ascending { "ASC" } else { "DESC" })
+        }
+        Some(o) => return Err(bad(format!("cannot order by `{o}`"))),
+        None if req.granularity.is_some() => "t ASC".into(),
+        None => format!("{} DESC", req.metrics[0]),
+    };
+    let limit = req.limit.unwrap_or(1000).clamp(1, 10_000);
+    let group_by = if group.is_empty() { String::new() } else { format!(" GROUP BY {}", group.join(", ")) };
+    let sql = format!(
+        "SELECT {} FROM {}.events WHERE {}{} ORDER BY {} LIMIT {}",
+        select.join(", "),
+        app.ch.db,
+        built.conditions,
+        group_by,
+        order,
+        limit
+    );
+    Ok((sql, params.0))
+}
+
+// ───────────────────────────── reports ─────────────────────────────
+
+#[derive(Deserialize)]
+pub struct ScopeReq {
+    #[serde(flatten)]
+    scope: Scope,
+}
+
+/// Headline numbers. Bounce and duration are properties of a visit, so they
+/// are computed per visit first and averaged after.
+fn overview_sql(app: &App, req: &ScopeReq) -> Result<(String, Vec<(String, String)>), Bad> {
+    let mut params = Params::default();
+    let built = scope_sql(app, &req.scope, &mut params)?;
+    let sql = format!(
+        "SELECT uniq(visitor_id) AS visitors, count() AS visits, sum(pv) AS pageviews, \
+         round(countIf(pv <= 1 AND interactions = 0) / greatest(count(), 1), 4) AS bounce_rate, \
+         round(avg(duration_s), 1) AS avg_visit_seconds, round(avg(active_s), 1) AS avg_active_seconds, \
+         round(avg(max_scroll), 1) AS avg_max_scroll_pct \
+         FROM (SELECT visit_id, any(visitor_id) AS visitor_id, countIf(kind = 'pageview') AS pv, \
+         countIf(kind IN ('custom', 'click')) AS interactions, \
+         dateDiff('second', min(ts), max(ts)) AS duration_s, sum(active_ms) / 1000 AS active_s, \
+         max(scroll_pct) AS max_scroll FROM {}.events WHERE {} GROUP BY visit_id)",
+        app.ch.db, built.conditions
+    );
+    Ok((sql, params.0))
+}
+
+#[derive(Deserialize)]
+pub struct Step {
+    kind: Option<String>,
+    name: Option<String>,
+    path: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct FunnelReq {
+    #[serde(flatten)]
+    scope: Scope,
+    steps: Vec<Step>,
+    /// Seconds a visitor has to get from the first step to the last.
+    #[serde(default = "one_day")]
+    window_seconds: u32,
+}
+
+fn one_day() -> u32 {
+    86_400
+}
+
+fn funnel_sql(app: &App, req: &FunnelReq) -> Result<(String, Vec<(String, String)>), Bad> {
+    if !(2..=12).contains(&req.steps.len()) {
+        return Err(bad("a funnel has between 2 and 12 steps"));
+    }
+    let mut params = Params::default();
+    let built = scope_sql(app, &req.scope, &mut params)?;
+    let mut conds = Vec::new();
+    for (i, s) in req.steps.iter().enumerate() {
+        let mut parts = Vec::new();
+        if let Some(k) = &s.kind {
+            parts.push(format!("kind = {}", params.bind("String", k.as_str())));
+        }
+        if let Some(n) = &s.name {
+            parts.push(format!("name = {}", params.bind("String", n.as_str())));
+        }
+        if let Some(p) = &s.path {
+            parts.push(format!("path = {}", params.bind("String", p.as_str())));
+        }
+        if parts.is_empty() {
+            return Err(bad(format!("step {} needs a kind, a name or a path", i + 1)));
+        }
+        conds.push(format!("({})", parts.join(" AND ")));
+    }
+    let sql = format!(
+        "SELECT level, count() AS visitors FROM (SELECT visitor_id, windowFunnel({})(toDateTime(ts), {}) AS level \
+         FROM {}.events WHERE {} GROUP BY visitor_id) GROUP BY level ORDER BY level",
+        req.window_seconds.clamp(1, 90 * 86_400),
+        conds.join(", "),
+        app.ch.db,
+        built.conditions
+    );
+    Ok((sql, params.0))
+}
+
+/// Where people get stuck: the elements that collect rage and dead clicks,
+/// and how many visits were frustrating. A visit counts as frustrated only
+/// when signals add up (rage and errors weigh 2, dead clicks 1, threshold 3),
+/// so one stray double click does not flag it.
+fn frustration_sql(app: &App, req: &ScopeReq) -> Result<[(String, Vec<(String, String)>); 2], Bad> {
+    let mut p1 = Params::default();
+    let b1 = scope_sql(app, &req.scope, &mut p1)?;
+    let elements = format!(
+        "SELECT path, el_selector, any(el_text) AS el_text, countIf(kind = 'rage_click') AS rage_clicks, \
+         countIf(kind = 'dead_click') AS dead_clicks, uniq(visit_id) AS visits FROM {}.events \
+         WHERE {} AND kind IN ('rage_click', 'dead_click') GROUP BY path, el_selector \
+         ORDER BY rage_clicks * 2 + dead_clicks DESC LIMIT 50",
+        app.ch.db, b1.conditions
+    );
+    let mut p2 = Params::default();
+    let b2 = scope_sql(app, &req.scope, &mut p2)?;
+    let visits = format!(
+        "SELECT count() AS visits, countIf(score >= 3) AS frustrated_visits, \
+         round(countIf(score >= 3) / greatest(count(), 1), 4) AS frustrated_share FROM \
+         (SELECT visit_id, countIf(kind = 'rage_click') * 2 + countIf(kind = 'error') * 2 + countIf(kind = 'dead_click') AS score \
+         FROM {}.events WHERE {} GROUP BY visit_id)",
+        app.ch.db, b2.conditions
+    );
+    Ok([(elements, p1.0), (visits, p2.0)])
+}
+
+/// How serious each visit was. Low: gone within five active seconds or
+/// without touching anything. High: several interactions plus a named event
+/// or three pages. Medium: the rest.
+fn intent_sql(app: &App, req: &ScopeReq) -> Result<(String, Vec<(String, String)>), Bad> {
+    let mut params = Params::default();
+    let built = scope_sql(app, &req.scope, &mut params)?;
+    let sql = format!(
+        "SELECT multiIf(active_s < 5 OR interactions = 0, 'low', interactions >= 2 AND (named > 0 OR pv >= 3), 'high', 'medium') AS intent, \
+         count() AS visits, round(avg(active_s), 1) AS avg_active_seconds FROM \
+         (SELECT visit_id, countIf(kind = 'pageview') AS pv, countIf(kind IN ('click', 'custom')) AS interactions, \
+         countIf(kind = 'custom') AS named, greatest(sum(active_ms) / 1000, toFloat64(dateDiff('second', min(ts), max(ts)))) AS active_s \
+         FROM {}.events WHERE {} GROUP BY visit_id) GROUP BY intent ORDER BY intent",
+        app.ch.db, built.conditions
+    );
+    Ok((sql, params.0))
+}
+
+// ───────────────────────────── handlers ─────────────────────────────
+
+fn authorised(app: &App, headers: &HeaderMap) -> bool {
+    headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .is_some_and(|k| app.api_keys.contains(k.trim()))
+}
+
+fn deny() -> Response {
+    (StatusCode::UNAUTHORIZED, Json(json!({"error": "a valid API key is required"}))).into_response()
+}
+
+fn invalid(e: Bad) -> Response {
+    (StatusCode::BAD_REQUEST, Json(json!({"error": e.0}))).into_response()
+}
+
+async fn run(app: &App, sql: String, params: Vec<(String, String)>) -> Result<Value, Response> {
+    app.ch.query(&sql, &params).await.map_err(|e| {
+        tracing::warn!(error = %e, "query failed");
+        (StatusCode::BAD_GATEWAY, Json(json!({"error": e}))).into_response()
+    })
+}
+
+fn shape(mut reply: Value) -> Value {
+    json!({
+        "rows": reply.get_mut("data").map(Value::take).unwrap_or(json!([])),
+        "stats": reply.get_mut("statistics").map(Value::take).unwrap_or(Value::Null),
+    })
+}
+
+pub async fn query(State(app): State<Arc<App>>, headers: HeaderMap, Json(req): Json<QueryReq>) -> Response {
+    if !authorised(&app, &headers) {
+        return deny();
+    }
+    let (sql, params) = match build_query(&app, &req) {
+        Ok(v) => v,
+        Err(e) => return invalid(e),
+    };
+    match run(&app, sql, params).await {
+        Ok(reply) => {
+            let mut out = shape(reply);
+            // Rows come back keyed d0, d1…; say which dimension each one is.
+            out["dimensions"] = json!(req.dimensions);
+            Json(out).into_response()
+        }
+        Err(r) => r,
+    }
+}
+
+pub async fn overview(State(app): State<Arc<App>>, headers: HeaderMap, Json(req): Json<ScopeReq>) -> Response {
+    if !authorised(&app, &headers) {
+        return deny();
+    }
+    let (sql, params) = match overview_sql(&app, &req) {
+        Ok(v) => v,
+        Err(e) => return invalid(e),
+    };
+    match run(&app, sql, params).await {
+        Ok(reply) => Json(shape(reply)).into_response(),
+        Err(r) => r,
+    }
+}
+
+pub async fn funnel(State(app): State<Arc<App>>, headers: HeaderMap, Json(req): Json<FunnelReq>) -> Response {
+    if !authorised(&app, &headers) {
+        return deny();
+    }
+    let (sql, params) = match funnel_sql(&app, &req) {
+        Ok(v) => v,
+        Err(e) => return invalid(e),
+    };
+    let reply = match run(&app, sql, params).await {
+        Ok(r) => r,
+        Err(r) => return r,
+    };
+    // ClickHouse answers "how many stopped at level N"; a funnel wants "how
+    // many reached step N", which is everyone at that level or beyond.
+    let mut stopped = vec![0u64; req.steps.len() + 1];
+    for row in reply["data"].as_array().into_iter().flatten() {
+        let level = row["level"].as_u64().unwrap_or(0) as usize;
+        if level < stopped.len() {
+            stopped[level] = row["visitors"].as_u64().unwrap_or(0);
+        }
+    }
+    let mut reached = vec![0u64; req.steps.len()];
+    let mut running = 0u64;
+    for i in (1..stopped.len()).rev() {
+        running += stopped[i];
+        reached[i - 1] = running;
+    }
+    let first = reached.first().copied().unwrap_or(0).max(1) as f64;
+    let steps: Vec<Value> = reached
+        .iter()
+        .enumerate()
+        .map(|(i, n)| {
+            let prev = if i == 0 { *n } else { reached[i - 1] };
+            json!({
+                "step": i + 1,
+                "visitors": n,
+                "share_of_first": (*n as f64 / first * 10_000.0).round() / 10_000.0,
+                "dropped_from_previous": prev.saturating_sub(*n),
+            })
+        })
+        .collect();
+    Json(json!({"steps": steps, "stats": reply["statistics"]})).into_response()
+}
+
+pub async fn frustration(State(app): State<Arc<App>>, headers: HeaderMap, Json(req): Json<ScopeReq>) -> Response {
+    if !authorised(&app, &headers) {
+        return deny();
+    }
+    let [(e_sql, e_params), (v_sql, v_params)] = match frustration_sql(&app, &req) {
+        Ok(v) => v,
+        Err(e) => return invalid(e),
+    };
+    let (elements, visits) = tokio::join!(run(&app, e_sql, e_params), run(&app, v_sql, v_params));
+    match (elements, visits) {
+        (Ok(e), Ok(v)) => Json(json!({"elements": e["data"], "visits": v["data"][0]})).into_response(),
+        (Err(r), _) | (_, Err(r)) => r,
+    }
+}
+
+pub async fn intent(State(app): State<Arc<App>>, headers: HeaderMap, Json(req): Json<ScopeReq>) -> Response {
+    if !authorised(&app, &headers) {
+        return deny();
+    }
+    let (sql, params) = match intent_sql(&app, &req) {
+        Ok(v) => v,
+        Err(e) => return invalid(e),
+    };
+    match run(&app, sql, params).await {
+        Ok(reply) => Json(shape(reply)).into_response(),
+        Err(r) => r,
+    }
+}

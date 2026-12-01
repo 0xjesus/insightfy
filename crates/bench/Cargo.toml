@@ -1,0 +1,13 @@
+[package]
+name = "insightfy-bench"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+clap = { version = "4.6.10", features = ["derive"] }
+hdrhistogram = "7.6.0"
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "json"] }
+serde_json = "1.0.154"
+tokio = { version = "1.54.1", features = ["full"] }

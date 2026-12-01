@@ -1,0 +1,35 @@
+# Copy to insightfy.toml. Every value here can also come from the environment
+# (INSIGHTFY_LISTEN, INSIGHTFY_SECRET, INSIGHTFY_CLICKHOUSE_URL, …_USER, …_PASSWORD,
+# …_DATABASE, INSIGHTFY_API_KEYS).
+
+# Address and port to listen on. Default: the loopback address, port 7225.
+# listen = "<address>:7225"
+
+# Required. Keys the visitor hash. Generate once with: openssl rand -hex 32
+secret = ""
+
+# Bearer keys for the query API and for events sent from your backend.
+api_keys = ["ifk_change_me"]
+
+[clickhouse]
+# Default: port 8123 on the loopback address.
+# url = "http://<clickhouse-host>:8123"
+database = "insightfy"
+user = "insightfy"
+password = ""
+
+[ingest]
+batch_max_rows = 50000       # flush at this many rows…
+flush_interval_ms = 500      # …or after this long, whichever is first
+max_concurrent_flushes = 4   # batches in flight to ClickHouse at once
+queue_capacity = 500000      # rows waiting for the writer; beyond it, 503
+spool_dir = "./spool"        # batches ClickHouse refused, replayed later
+visit_timeout_secs = 1800
+trust_proxy_headers = true   # false when exposed without a reverse proxy
+drop_bots = false            # false = store bots labelled; true = discard
+respect_dnt = false
+
+[[websites]]
+id = "00000000-0000-0000-0000-000000000000"
+name = "My site"
+domains = ["example.com"]    # empty = accept any hostname

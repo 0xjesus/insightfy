@@ -1,0 +1,149 @@
+-- Insightfy schema. The server applies it on startup, one statement at a time
+-- (statements are separated by a line holding only `;;`). `{db}` is replaced by
+-- the configured database name. Every statement is idempotent.
+
+CREATE DATABASE IF NOT EXISTS {db}
+;;
+
+-- One row per thing that happened. Columns that only apply to some kinds
+-- (clicks, engagement, vitals) stay at their default for the rest; with
+-- LowCardinality and sparse columns that costs almost nothing on disk.
+CREATE TABLE IF NOT EXISTS {db}.events
+(
+    website_id      UUID,
+    event_id        UUID,
+    -- Who: a cookieless hash that rotates monthly, the 30-minute visit, and
+    -- the id the site gave us once the person logged in (empty until then).
+    visitor_id      UUID,
+    visit_id        UUID,
+    distinct_id     String,
+    ts              DateTime64(3, 'UTC'),
+    received_at     DateTime64(3, 'UTC'),
+    -- What: pageview | custom | click | engagement | rage_click | dead_click
+    --       | error | vitals | identify | http_log
+    kind            LowCardinality(String),
+    name            String,
+    tag             LowCardinality(String),
+    -- browser = sent by the tracker, server = sent by the site's backend
+    source          LowCardinality(String),
+    -- Where
+    hostname        LowCardinality(String),
+    path            String,
+    query           String,
+    title           String,
+    referrer_domain String,
+    referrer_path   String,
+    utm_source      String,
+    utm_medium      String,
+    utm_campaign    String,
+    utm_content     String,
+    utm_term        String,
+    click_id_type   LowCardinality(String),
+    click_id        String,
+    -- With what
+    browser         LowCardinality(String),
+    os              LowCardinality(String),
+    device          LowCardinality(String),
+    screen          LowCardinality(String),
+    language        LowCardinality(String),
+    country         LowCardinality(String),
+    region          LowCardinality(String),
+    city            String,
+    -- human | bot | ai_agent | automation. Bots are kept and labelled, with
+    -- the rule that matched, instead of being dropped without a trace.
+    traffic_type    LowCardinality(String),
+    bot_reason      LowCardinality(String),
+    -- Click detail (click, rage_click, dead_click)
+    el_tag          LowCardinality(String),
+    el_text         String,
+    el_selector     String,
+    el_href         String,
+    click_x         Int32,
+    click_y         Int32,
+    -- Engagement: time with the tab visible and focused, deepest scroll
+    active_ms       UInt32,
+    scroll_pct      UInt8,
+    -- Web vitals
+    lcp             Nullable(Float32),
+    inp             Nullable(Float32),
+    cls             Nullable(Float32),
+    fcp             Nullable(Float32),
+    ttfb            Nullable(Float32),
+    -- Money
+    revenue         Nullable(Decimal(18, 4)),
+    currency        LowCardinality(String),
+    -- Custom properties, flattened with dots: strings and numbers apart so
+    -- numbers can be summed without casting.
+    props_s         Map(LowCardinality(String), String),
+    props_n         Map(LowCardinality(String), Float64)
+)
+ENGINE = MergeTree
+PARTITION BY toYYYYMM(ts)
+ORDER BY (website_id, toDate(ts), kind, visitor_id, ts)
+-- Remembers the last batches so a retried insert is not stored twice.
+SETTINGS index_granularity = 8192, non_replicated_deduplication_window = 1000
+;;
+
+-- Everything that was rejected, with the stage and the reason. Nothing is
+-- lost silently: a bad payload can be inspected, fixed and replayed.
+CREATE TABLE IF NOT EXISTS {db}.failed_events
+(
+    received_at DateTime64(3, 'UTC'),
+    website_id  String,
+    endpoint    LowCardinality(String),
+    stage       LowCardinality(String),
+    reason      String,
+    payload     String
+)
+ENGINE = MergeTree
+PARTITION BY toYYYYMM(received_at)
+ORDER BY (received_at)
+TTL toDateTime(received_at) + INTERVAL 90 DAY
+;;
+
+-- Anonymous visitor <-> known person. Written on identify; queries join it
+-- to attach the anonymous history to the person.
+CREATE TABLE IF NOT EXISTS {db}.identity_links
+(
+    website_id  UUID,
+    visitor_id  UUID,
+    distinct_id String,
+    linked_at   DateTime64(3, 'UTC')
+)
+ENGINE = ReplacingMergeTree(linked_at)
+ORDER BY (website_id, visitor_id, distinct_id)
+;;
+
+-- Hourly rollup so the common dashboard numbers never scan raw events.
+CREATE TABLE IF NOT EXISTS {db}.events_hourly
+(
+    website_id   UUID,
+    hour         DateTime('UTC'),
+    kind         LowCardinality(String),
+    traffic_type LowCardinality(String),
+    hostname     LowCardinality(String),
+    path         String,
+    events       SimpleAggregateFunction(sum, UInt64),
+    visitors     AggregateFunction(uniq, UUID),
+    visits       AggregateFunction(uniq, UUID),
+    active_ms    SimpleAggregateFunction(sum, UInt64)
+)
+ENGINE = AggregatingMergeTree
+PARTITION BY toYYYYMM(hour)
+ORDER BY (website_id, hour, kind, traffic_type, hostname, path)
+;;
+
+CREATE MATERIALIZED VIEW IF NOT EXISTS {db}.events_hourly_mv TO {db}.events_hourly AS
+SELECT
+    website_id,
+    toStartOfHour(ts)        AS hour,
+    kind,
+    traffic_type,
+    hostname,
+    path,
+    count()                  AS events,
+    uniqState(visitor_id)    AS visitors,
+    uniqState(visit_id)      AS visits,
+    sum(toUInt64(active_ms)) AS active_ms
+FROM {db}.events
+GROUP BY website_id, hour, kind, traffic_type, hostname, path

@@ -1,0 +1,302 @@
+/*! Insightfy tracker. MIT. No cookies, no local storage, no fingerprinting. */
+(function (w, d) {
+  'use strict';
+  var script = d.currentScript;
+  if (!script || w.insightfy) return;
+
+  function attr(name) { return script.getAttribute('data-' + name); }
+  var website = attr('website-id');
+  if (!website) return;
+
+  var host = (attr('host') || new URL(script.src, location.href).origin).replace(/\/$/, '');
+  var endpoint = host + '/v1/events';
+  var domains = (attr('domains') || '').split(',').map(function (s) { return s.trim(); }).filter(Boolean);
+  var autocapture = attr('autocapture') !== 'false';
+  var hookName = attr('before-send');
+  var disabled =
+    (domains.length && domains.indexOf(location.hostname) < 0) ||
+    w.name === 'insightfy.disabled' ||
+    (attr('do-not-track') === 'true' && navigator.doNotTrack === '1');
+
+  var FLUSH_MS = 2000, MAX_QUEUE = 40;
+  var queue = [], timer = 0, person = '';
+
+  function currentUrl() { return location.pathname + location.search; }
+
+  // ── sending ─────────────────────────────────────────────────────────────
+  // Events wait up to two seconds and leave together: one request carries a
+  // pageview and the clicks that followed it.
+  function flush(leaving) {
+    clearTimeout(timer);
+    timer = 0;
+    if (!queue.length) return;
+    var body = JSON.stringify({
+      website: website,
+      hostname: location.hostname,
+      screen: w.screen.width + 'x' + w.screen.height,
+      language: navigator.language,
+      id: person,
+      sent_at: Date.now(),
+      events: queue.splice(0)
+    });
+    // A string body is sent as text/plain: no CORS preflight.
+    if (leaving && navigator.sendBeacon && navigator.sendBeacon(endpoint, body)) return;
+    fetch(endpoint, { method: 'POST', body: body, keepalive: body.length < 60000, credentials: 'omit' }).catch(function () {});
+  }
+
+  function push(event) {
+    if (disabled) return;
+    event.ts = Date.now();
+    if (!event.url) event.url = currentUrl();
+    if (hookName && typeof w[hookName] === 'function') {
+      try { event = w[hookName](event.kind, event); } catch (e) { return; }
+      if (!event) return;
+    }
+    queue.push(event);
+    if (queue.length >= MAX_QUEUE) flush();
+    else if (!timer) timer = setTimeout(flush, FLUSH_MS);
+  }
+
+  // ── engagement: time actually looking at the page, deepest scroll ───────
+  var activeSince = 0, activeMs = 0, maxScroll = 0, pageUrl = currentUrl();
+
+  function isActive() { return d.visibilityState === 'visible' && d.hasFocus(); }
+  function resume() { if (!activeSince && isActive()) activeSince = Date.now(); }
+  function pause() { if (activeSince) { activeMs += Date.now() - activeSince; activeSince = 0; } }
+
+  function measureScroll() {
+    var doc = d.documentElement;
+    var height = Math.max(doc.scrollHeight, d.body ? d.body.scrollHeight : 0);
+    if (!height) return;
+    var pct = Math.round(((w.scrollY || doc.scrollTop) + w.innerHeight) / height * 100);
+    if (pct > maxScroll) maxScroll = Math.min(pct, 100);
+  }
+
+  // Sends what accumulated since the last report, so the parts add up.
+  function reportEngagement() {
+    pause();
+    measureScroll();
+    if (activeMs >= 1000) {
+      push({ kind: 'engagement', url: pageUrl, active_ms: activeMs, scroll_pct: maxScroll });
+      activeMs = 0;
+    }
+    resume();
+  }
+
+  // ── pageviews, including single-page navigation ─────────────────────────
+  var lastUrl = '';
+  function pageview() {
+    var url = currentUrl();
+    if (url === lastUrl) return;
+    var referrer = lastUrl ? location.origin + lastUrl : d.referrer;
+    if (lastUrl) { reportEngagement(); maxScroll = 0; }
+    lastUrl = pageUrl = url;
+    push({ kind: 'pageview', url: url, referrer: referrer, title: d.title });
+    measureScroll();
+  }
+
+  ['pushState', 'replaceState'].forEach(function (name) {
+    var original = history[name];
+    history[name] = function () {
+      var result = original.apply(this, arguments);
+      setTimeout(pageview, 0);
+      return result;
+    };
+  });
+  w.addEventListener('popstate', function () { setTimeout(pageview, 0); });
+
+  // ── clicks: every one, described well enough to name later ──────────────
+  var INTERACTIVE = 'a,button,[role="button"],input,select,textarea,label,summary,[onclick],[data-insightfy-event]';
+
+  function selectorOf(el) {
+    var parts = [];
+    for (var n = el, depth = 0; n && n.nodeType === 1 && depth < 4; n = n.parentElement, depth++) {
+      var part = n.tagName.toLowerCase();
+      if (n.id) { parts.unshift(part + '#' + n.id); break; }
+      var cls = typeof n.className === 'string' ? n.className.trim().split(/\s+/).slice(0, 2).join('.') : '';
+      parts.unshift(cls ? part + '.' + cls : part);
+    }
+    return parts.join('>').slice(0, 300);
+  }
+
+  function textOf(el) {
+    var tag = el.tagName;
+    // Never read what a person typed.
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') {
+      return (el.getAttribute('aria-label') || el.name || el.type || '').slice(0, 80);
+    }
+    return (el.getAttribute('aria-label') || el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 80);
+  }
+
+  function describe(el, e) {
+    return {
+      tag: el.tagName.toLowerCase(),
+      text: textOf(el),
+      selector: selectorOf(el),
+      href: el.href && typeof el.href === 'string' ? el.href.slice(0, 500) : '',
+      x: Math.round(e.pageX),
+      y: Math.round(e.pageY)
+    };
+  }
+
+  function dataProps(el, prefix) {
+    var props = null;
+    for (var i = 0; i < el.attributes.length; i++) {
+      var a = el.attributes[i];
+      if (a.name.indexOf(prefix) === 0 && a.name.length > prefix.length) {
+        (props = props || {})[a.name.slice(prefix.length)] = a.value;
+      }
+    }
+    return props;
+  }
+
+  // Rage: three clicks within a second, within 30px of each other.
+  var recent = [], rageUntil = 0;
+  function isRage(e) {
+    var now = Date.now();
+    recent.push({ t: now, x: e.clientX, y: e.clientY });
+    recent = recent.filter(function (c) { return now - c.t < 1000; });
+    if (now < rageUntil || recent.length < 3) return false;
+    var close = recent.filter(function (c) { return Math.abs(c.x - e.clientX) < 30 && Math.abs(c.y - e.clientY) < 30; });
+    if (close.length < 3) return false;
+    rageUntil = now + 2000;
+    recent = [];
+    return true;
+  }
+
+  // Dead: a click on something that looks clickable, after which nothing
+  // near it changes, nothing loads and the page does not move. "Near it"
+  // matters: a page with animations changes hundreds of times a second on
+  // its own, so only changes around the clicked element, or new nodes placed
+  // directly under <body> (dialogs, toasts), count as a response.
+  var REGION = 'section,article,form,dialog,nav,header,footer,main,aside,[role="dialog"],[role="tabpanel"],[role="menu"]';
+  var deadLeft = 5, watching = false;
+  function watchDead(el, info) {
+    if (watching || deadLeft <= 0 || !w.MutationObserver) return;
+    var tag = el.tagName;
+    if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA' || tag === 'LABEL') return;
+    if (tag === 'A' && (el.target === '_blank' || el.hasAttribute('download') || /^(mailto|tel|sms):/.test(el.getAttribute('href') || ''))) return;
+    watching = true;
+    var region = el.closest(REGION);
+    if (!region || region === d.body) region = el.parentElement && el.parentElement !== d.body ? el.parentElement : el;
+    var url = location.href, scroll = w.scrollY, alive = false;
+    var resources = w.performance && performance.getEntriesByType ? performance.getEntriesByType('resource').length : 0;
+    var observer = new MutationObserver(function (list) {
+      for (var i = 0; i < list.length && !alive; i++) {
+        var m = list[i];
+        alive = region.contains(m.target) || (m.target === d.body && m.addedNodes.length > 0);
+      }
+    });
+    observer.observe(d.documentElement, { childList: true, subtree: true, attributes: true, characterData: true });
+    setTimeout(function () {
+      observer.disconnect();
+      watching = false;
+      var loaded = w.performance && performance.getEntriesByType ? performance.getEntriesByType('resource').length : 0;
+      if (alive || location.href !== url || Math.abs(w.scrollY - scroll) > 4 || loaded !== resources || d.visibilityState !== 'visible') return;
+      deadLeft--;
+      push({ kind: 'dead_click', el: info });
+    }, 1000);
+  }
+
+  function onClick(e) {
+    var target = e.target && e.target.nodeType === 1 ? e.target : null;
+    if (!target || target.closest('[data-insightfy-ignore]')) return;
+    var el = target.closest(INTERACTIVE) || target;
+    var info = describe(el, e);
+    if (isRage(e)) push({ kind: 'rage_click', el: info });
+
+    var named = el.closest('[data-insightfy-event]');
+    if (named) {
+      push({
+        kind: 'custom',
+        name: named.getAttribute('data-insightfy-event'),
+        props: dataProps(named, 'data-insightfy-event-'),
+        el: info
+      });
+    }
+    if (!autocapture) return;
+    push({ kind: 'click', el: info });
+    var clickable = el !== target || el.matches(INTERACTIVE) || getComputedStyle(el).cursor === 'pointer';
+    if (clickable) watchDead(el, info);
+  }
+
+  // ── errors ──────────────────────────────────────────────────────────────
+  var errorsLeft = 10, seenErrors = {};
+  function reportError(name, message, stack, source) {
+    message = String(message || '').slice(0, 300);
+    if (errorsLeft <= 0 || seenErrors[message]) return;
+    seenErrors[message] = 1;
+    errorsLeft--;
+    push({ kind: 'error', name: name || 'Error', props: { message: message, stack: String(stack || '').slice(0, 500), source: source || '' } });
+  }
+
+  // ── web vitals ──────────────────────────────────────────────────────────
+  var vitals = {}, vitalsSent = false;
+  function observe(type, handler, options) {
+    try {
+      var po = new PerformanceObserver(function (list) { list.getEntries().forEach(handler); });
+      po.observe(Object.assign({ type: type, buffered: true }, options || {}));
+    } catch (e) { /* this browser does not report this entry type */ }
+  }
+  if (w.PerformanceObserver) {
+    observe('largest-contentful-paint', function (e) { vitals.lcp = Math.round(e.startTime); });
+    observe('paint', function (e) { if (e.name === 'first-contentful-paint') vitals.fcp = Math.round(e.startTime); });
+    observe('layout-shift', function (e) { if (!e.hadRecentInput) vitals.cls = Math.round(((vitals.cls || 0) + e.value) * 10000) / 10000; });
+    observe('event', function (e) { if (e.interactionId && e.duration > (vitals.inp || 0)) vitals.inp = Math.round(e.duration); }, { durationThreshold: 40 });
+    observe('navigation', function (e) { if (e.responseStart > 0) vitals.ttfb = Math.round(e.responseStart); });
+  }
+  function reportVitals() {
+    if (vitalsSent || vitals.lcp === undefined) return;
+    vitalsSent = true;
+    var event = { kind: 'vitals', url: pageUrl };
+    for (var key in vitals) event[key] = vitals[key];
+    push(event);
+  }
+
+  // ── leaving ─────────────────────────────────────────────────────────────
+  function leave() {
+    reportEngagement();
+    reportVitals();
+    flush(true);
+  }
+
+  // ── public API ──────────────────────────────────────────────────────────
+  var api = {
+    track: function (name, props) { push({ kind: 'custom', name: String(name), props: props || null }); },
+    identify: function (id, traits) { person = String(id || ''); if (person) push({ kind: 'identify', id: person, props: traits || null }); },
+    pageview: function () { lastUrl = ''; pageview(); },
+    flush: function () { flush(false); },
+    disable: function () { disabled = true; queue = []; },
+    enable: function () { disabled = false; }
+  };
+  w.insightfy = api;
+  // `data-expose-as="name"` also publishes track/identify as window[name],
+  // for a site whose code already calls another analytics global.
+  var alias = attr('expose-as');
+  if (alias && /^[A-Za-z_$][\w$]*$/.test(alias) && !w[alias]) {
+    w[alias] = {
+      track: function (name, data) { if (typeof name === 'string') api.track(name, data); else api.pageview(); },
+      identify: function (id, data) { if (typeof id === 'string') api.identify(id, data); }
+    };
+  }
+
+  d.addEventListener('click', onClick, true);
+  w.addEventListener('scroll', measureScroll, { passive: true });
+  w.addEventListener('focus', resume);
+  w.addEventListener('blur', pause);
+  d.addEventListener('visibilitychange', function () { if (d.visibilityState === 'hidden') leave(); else resume(); });
+  w.addEventListener('pagehide', leave);
+  w.addEventListener('error', function (e) {
+    if (e.error || e.message) reportError(e.error && e.error.name, e.message, e.error && e.error.stack, e.filename ? e.filename + ':' + e.lineno : '');
+  });
+  w.addEventListener('unhandledrejection', function (e) {
+    var r = e.reason || {};
+    reportError(r.name || 'UnhandledRejection', r.message || String(r), r.stack, '');
+  });
+
+  resume();
+  // As early as the document exists: a visitor who leaves before the page
+  // finishes loading still counts.
+  if (d.readyState === 'loading') d.addEventListener('DOMContentLoaded', pageview, { once: true });
+  else pageview();
+})(window, document);
