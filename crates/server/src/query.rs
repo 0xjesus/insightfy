@@ -725,7 +725,10 @@ pub struct ReplaysReq {
 }
 
 /// The recorded visits of a period, newest first, each with what is known
-/// about the visitor's device from its events.
+/// about the visitor's device from its events. `pages` are the pages of the
+/// visit in the order they were seen (up to 20, without immediate repeats);
+/// when the visit has no pageview events, the pages the recorder saw, in no
+/// particular order.
 pub async fn replays(State(app): State<Arc<App>>, headers: HeaderMap, Json(req): Json<ReplaysReq>) -> Response {
     if !authorised(&app, &headers) {
         return deny();
@@ -741,12 +744,13 @@ pub async fn replays(State(app): State<Arc<App>>, headers: HeaderMap, Json(req):
     let db = &app.ch.db;
     let sql = format!(
         "SELECT toString(r.visit_id) AS visit, toString(r.started) AS started, r.seconds AS seconds, r.events AS events, r.bytes AS bytes, \
-         r.playable AS playable, r.pages AS pages, e.browser AS browser, e.os AS os, e.device AS device, e.country AS country, e.city AS city, \
+         r.playable AS playable, if(empty(e.visited), r.pages, e.visited) AS pages, e.browser AS browser, e.os AS os, e.device AS device, e.country AS country, e.city AS city, \
          e.pageviews AS pageviews \
          FROM (SELECT visit_id, min(ts_start) AS started, dateDiff('second', min(ts_start), max(ts_end)) AS seconds, sum(events) AS events, \
          sum(size) AS bytes, max(has_snapshot) AS playable, groupUniqArray(10)(path) AS pages FROM {db}.replay_chunks \
          WHERE website_id = {site} AND received_at >= {from} AND received_at < {to} GROUP BY visit_id) AS r \
          LEFT JOIN (SELECT visit_id, any(browser) AS browser, any(os) AS os, any(device) AS device, any(country) AS country, anyIf(city, city != '') AS city, \
+         arraySlice(arrayCompact(arrayMap(x -> x.2, arraySort(groupArrayIf(500)((ts, path), kind = 'pageview')))), 1, 20) AS visited, \
          countIf(kind = 'pageview') AS pageviews FROM {db}.events WHERE website_id = {site} AND ts >= {from} - INTERVAL 1 DAY AND ts < {to} + INTERVAL 1 DAY \
          GROUP BY visit_id) AS e ON e.visit_id = r.visit_id ORDER BY r.started DESC LIMIT {}",
         req.limit.unwrap_or(100).clamp(1, 1000)
