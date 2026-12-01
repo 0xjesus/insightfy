@@ -2,12 +2,25 @@
 //! MaxMind's `.mmdb` format (GeoLite2 City, DB-IP City Lite and the like).
 //! Nothing is sent anywhere: the lookup is a read of that file in memory.
 
+use dashmap::DashMap;
 use maxminddb::{geoip2, Reader};
-use std::{net::IpAddr, path::Path};
+use std::{
+    hash::{BuildHasher, RandomState},
+    net::IpAddr,
+    path::Path,
+    sync::Arc,
+};
 
 pub struct Geo {
     reader: Reader<Vec<u8>>,
+    /// Answers already given, by a hash of the address: a visit sends many
+    /// events from the same one, and decoding a record is the slow part.
+    seen: DashMap<u64, Option<Arc<Place>>>,
+    hasher: RandomState,
 }
+
+/// Past this many addresses the cache starts again.
+const CACHE_LIMIT: usize = 200_000;
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Place {
@@ -21,11 +34,24 @@ pub struct Place {
 
 impl Geo {
     pub fn open(path: &Path) -> Result<Self, String> {
-        Reader::open_readfile(path).map(|reader| Self { reader }).map_err(|e| format!("cannot open geo database {}: {e}", path.display()))
+        Reader::open_readfile(path).map(|reader| Self { reader, seen: DashMap::new(), hasher: RandomState::new() }).map_err(|e| format!("cannot open geo database {}: {e}", path.display()))
     }
 
     /// None when the address is not valid, is private, or is not in the file.
-    pub fn locate(&self, address: &str) -> Option<Place> {
+    pub fn locate(&self, address: &str) -> Option<Arc<Place>> {
+        let key = self.hasher.hash_one(address);
+        if let Some(hit) = self.seen.get(&key) {
+            return hit.clone();
+        }
+        let place = self.read(address).map(Arc::new);
+        if self.seen.len() >= CACHE_LIMIT {
+            self.seen.clear();
+        }
+        self.seen.insert(key, place.clone());
+        place
+    }
+
+    fn read(&self, address: &str) -> Option<Place> {
         let ip: IpAddr = address.trim().parse().ok()?;
         let found = self.reader.lookup(ip).ok()?;
         let record: geoip2::City = found.decode().ok()??;

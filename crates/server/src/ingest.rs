@@ -40,6 +40,7 @@ pub struct App {
     pub sessions: Sessions,
     pub limiter: crate::limit::RateLimiter,
     pub geo: Option<crate::geo::Geo>,
+    pub clients: enrich::ClientCache,
     pub writer: Writer,
     pub metrics: Arc<Metrics>,
     pub ch: crate::clickhouse::Ch,
@@ -125,7 +126,7 @@ impl Reject {
 }
 
 pub enum Outcome {
-    Stored { visitor: Uuid, visit: Uuid, token: String },
+    Stored { visitor: Uuid, visit: Uuid },
     /// Accepted but deliberately not stored (Do Not Track, dropped bot).
     Skipped,
     /// The queue to the writer is full.
@@ -154,7 +155,7 @@ fn header<'a>(h: &'a HeaderMap, name: &str) -> &'a str {
 }
 
 impl Ctx {
-    fn new(app: &App, endpoint: &'static str, headers: &HeaderMap, peer: SocketAddr) -> Self {
+    pub(crate) fn new(app: &App, endpoint: &'static str, headers: &HeaderMap, peer: SocketAddr) -> Self {
         let mut ip = String::new();
         if app.cfg.ingest.trust_proxy_headers {
             for name in ["cf-connecting-ip", "x-real-ip", "x-forwarded-for"] {
@@ -412,7 +413,7 @@ fn revenue_of(data: &Map<String, Value>) -> Result<Option<(f64, String)>, String
     }
 }
 
-fn domain_allowed(site: &Website, host: &str) -> bool {
+pub(crate) fn domain_allowed(site: &Website, host: &str) -> bool {
     if site.domains.is_empty() || host.is_empty() {
         return true;
     }
@@ -424,6 +425,20 @@ fn domain_allowed(site: &Website, host: &str) -> bool {
                 && host[host.len() - d.len()..].eq_ignore_ascii_case(d)
                 && host.as_bytes()[host.len() - d.len() - 1] == b'.')
     })
+}
+
+/// Who sent this: the id the client keeps, when it sends one, or else the
+/// hash of address and browser.
+pub(crate) fn visitor_of(app: &App, website: &Uuid, ip: &str, user_agent: &str, anonymous_id: &str, ts_ms: i64) -> Result<Uuid, Reject> {
+    let anonymous_id = anonymous_id.trim();
+    if anonymous_id.is_empty() {
+        return Ok(app.sessions.visitor(website, ip, user_agent, ts_ms));
+    }
+    let valid = (8..=64).contains(&anonymous_id.len()) && anonymous_id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+    if !valid {
+        return Err(Reject::new("schema", "anonymous_id must be 8 to 64 letters, digits, - or _"));
+    }
+    Ok(app.sessions.visitor_from_id(website, anonymous_id))
 }
 
 // ───────────────────────────── the pipeline ─────────────────────────────
@@ -490,7 +505,7 @@ pub fn process(app: &App, ctx: &Ctx, inp: Input, slot: &mut Slot) -> Result<Outc
     // 4. Who is asking. A backend holding an API key may speak for a visitor.
     let ip = inp.ip.as_deref().filter(|_| ctx.authed).unwrap_or(&ctx.ip);
     let user_agent = inp.user_agent.as_deref().filter(|_| ctx.authed).unwrap_or(&ctx.user_agent);
-    let traffic = enrich::classify(user_agent);
+    let (traffic, client) = app.clients.get(user_agent, &inp.screen);
     if !traffic.is_human() {
         Metrics::inc(&app.metrics.events_bot);
         if app.cfg.ingest.drop_bots {
@@ -504,12 +519,11 @@ pub fn process(app: &App, ctx: &Ctx, inp: Input, slot: &mut Slot) -> Result<Outc
 
     // Where from: what a proxy header says, or else the local database.
     let located = if ctx.country.is_empty() { app.geo.as_ref().and_then(|g| g.locate(ip)) } else { None };
-    let (country, region, city) = match &located {
+    let (country, region, city) = match located.as_deref() {
         Some(p) => (p.country.as_str(), p.region.as_str(), p.city.as_str()),
         None => (ctx.country.as_str(), ctx.region.as_str(), ctx.city.as_str()),
     };
 
-    let client = enrich::parse_ua(user_agent, &inp.screen);
     let campaign = enrich::campaign(&url.query);
     let referrer = enrich::split_url(&inp.referrer);
     let internal = referrer.host.is_empty() || enrich::strip_www(&referrer.host) == enrich::strip_www(&hostname);
@@ -518,16 +532,7 @@ pub fn process(app: &App, ctx: &Ctx, inp: Input, slot: &mut Slot) -> Result<Outc
 
     // 5. Visitor and visit.
     let distinct_id = clip(inp.distinct_id.trim(), 100);
-    let anonymous_id = inp.anonymous_id.trim();
-    let visitor = if anonymous_id.is_empty() {
-        app.sessions.visitor(&website, ip, user_agent, ts_ms)
-    } else {
-        let valid = (8..=64).contains(&anonymous_id.len()) && anonymous_id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
-        if !valid {
-            return Err(Reject::new("schema", "anonymous_id must be 8 to 64 letters, digits, - or _"));
-        }
-        app.sessions.visitor_from_id(&website, anonymous_id)
-    };
+    let visitor = visitor_of(app, &website, ip, user_agent, &inp.anonymous_id, ts_ms)?;
     // Where it was clicked: from the element, or from numeric x, y, w, h
     // properties, which is how an app reports a tap.
     let point = if inp.el.w > 0 && inp.el.h > 0 {
@@ -613,12 +618,11 @@ pub fn process(app: &App, ctx: &Ctx, inp: Input, slot: &mut Slot) -> Result<Outc
         }
     }
     Metrics::inc(&app.metrics.events_accepted);
-    let token = app.sessions.token(&visitor, &resolved.visit, ctx.now_ms);
-    Ok(Outcome::Stored { visitor, visit: resolved.visit, token })
+    Ok(Outcome::Stored { visitor, visit: resolved.visit })
 }
 
 /// Refuses a request whose address has used up its minute's allowance.
-fn over_limit(app: &App, ctx: &Ctx, events: usize) -> Option<Response> {
+pub(crate) fn over_limit(app: &App, ctx: &Ctx, events: usize) -> Option<Response> {
     if ctx.authed || app.limiter.allow(&ctx.ip, events.max(1), ctx.now_ms) {
         return None;
     }
@@ -767,9 +771,10 @@ pub async fn send_single(
     };
     let website = input.website.clone();
     match process(&app, &ctx, input, &mut Slot::Queue(&app.writer)) {
-        Ok(Outcome::Stored { visitor, visit, token }) => {
+        Ok(Outcome::Stored { visitor, visit }) => {
             // Trackers of this protocol read `cache` and send it back with
             // the next request; it is the visit token.
+            let token = app.sessions.token(&visitor, &visit, ctx.now_ms);
             Json(json!({"cache": token, "sessionId": visitor, "visitId": visit})).into_response()
         }
         Ok(Outcome::Skipped) => Json(json!({"skipped": true})).into_response(),
@@ -815,7 +820,7 @@ pub async fn send_many(
     };
     let mut slot = Slot::Reserved(permits);
     let mut processed = 0usize;
-    let mut cache: Option<String> = None;
+    let mut last: Option<(Uuid, Uuid)> = None;
     let mut errors: Vec<Value> = Vec::new();
     for (index, raw) in items.iter().enumerate() {
         let mut website = String::new();
@@ -827,9 +832,9 @@ pub async fn send_many(
                 process(&app, &ctx, input, &mut slot)
             });
         match result {
-            Ok(Outcome::Stored { token, .. }) => {
+            Ok(Outcome::Stored { visitor, visit }) => {
                 processed += 1;
-                cache = Some(token);
+                last = Some((visitor, visit));
             }
             Ok(Outcome::Skipped) | Ok(Outcome::Busy) => processed += 1,
             Err(reject) => {
@@ -838,6 +843,8 @@ pub async fn send_many(
             }
         }
     }
+    // Signed once for the request, not once per event.
+    let cache = last.map(|(visitor, visit)| app.sessions.token(&visitor, &visit, ctx.now_ms));
     Json(json!({"size": items.len(), "processed": processed, "errors": errors.len(), "details": errors, "cache": cache})).into_response()
 }
 
@@ -945,7 +952,7 @@ pub async fn events_native(
     let mut slot = Slot::Reserved(permits);
     let (mut accepted, mut busy_count) = (0usize, 0usize);
     let mut failures: Vec<Value> = Vec::new();
-    let mut who: Option<(Uuid, Uuid, String)> = None;
+    let mut who: Option<(Uuid, Uuid)> = None;
     for (index, raw) in batch.events.iter().enumerate() {
         let pick = |own: String, shared: &str| if own.is_empty() { shared.to_string() } else { own };
         let result = serde_json::from_str::<NativeEvent>(raw.get())
@@ -983,9 +990,9 @@ pub async fn events_native(
                 }, &mut slot)
             });
         match result {
-            Ok(Outcome::Stored { visitor, visit, token }) => {
+            Ok(Outcome::Stored { visitor, visit }) => {
                 accepted += 1;
-                who = Some((visitor, visit, token));
+                who = Some((visitor, visit));
             }
             Ok(Outcome::Skipped) => {}
             Ok(Outcome::Busy) => busy_count += 1,
@@ -1001,9 +1008,9 @@ pub async fn events_native(
     Json(json!({
         "accepted": accepted,
         "rejected": failures,
-        "visitor": who.as_ref().map(|w| w.0),
-        "visit": who.as_ref().map(|w| w.1),
-        "visit_token": who.as_ref().map(|w| w.2.as_str()),
+        "visitor": who.map(|w| w.0),
+        "visit": who.map(|w| w.1),
+        "visit_token": who.map(|(visitor, visit)| app.sessions.token(&visitor, &visit, ctx.now_ms)),
     }))
     .into_response()
 }

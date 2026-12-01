@@ -23,16 +23,18 @@ pub enum Table {
     Events,
     Failed,
     Identity,
+    Replay,
 }
 
 impl Table {
-    const ALL: [Table; 3] = [Table::Events, Table::Failed, Table::Identity];
+    const ALL: [Table; 4] = [Table::Events, Table::Failed, Table::Identity, Table::Replay];
 
     pub fn name(self) -> &'static str {
         match self {
             Table::Events => "events",
             Table::Failed => "failed_events",
             Table::Identity => "identity_links",
+            Table::Replay => "replay_chunks",
         }
     }
 
@@ -104,7 +106,7 @@ pub fn spawn(
     let flush_every = Duration::from_millis(cfg.flush_interval_ms.max(10));
 
     let handle = tokio::spawn(async move {
-        let mut bufs: [Buf; 3] = Default::default();
+        let mut bufs: [Buf; 4] = Default::default();
         let mut flushes: JoinSet<()> = JoinSet::new();
         let mut inbox: Vec<Line> = Vec::with_capacity(4096);
         let mut tick = tokio::time::interval(flush_every);

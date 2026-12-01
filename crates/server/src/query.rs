@@ -679,3 +679,98 @@ mod tests {
         assert!(!rollup_answers(&with("timezone", json!("Asia/Kolkata"))));
     }
 }
+
+// ───────────────────────────── recordings ─────────────────────────────
+
+#[derive(Deserialize)]
+pub struct ReplaysReq {
+    website: Uuid,
+    from: String,
+    to: String,
+    #[serde(default = "utc")]
+    timezone: String,
+    limit: Option<u32>,
+}
+
+/// The recorded visits of a period, newest first, each with what is known
+/// about the visitor's device from its events.
+pub async fn replays(State(app): State<Arc<App>>, headers: HeaderMap, Json(req): Json<ReplaysReq>) -> Response {
+    if !authorised(&app, &headers) {
+        return deny();
+    }
+    if !app.registry.has_site(&req.website) {
+        return invalid(bad("unknown website"));
+    }
+    let mut p = Params::default();
+    let site = p.bind("UUID", req.website.to_string());
+    let tz = p.bind("String", req.timezone.as_str());
+    let from = format!("parseDateTimeBestEffort({}, {tz})", p.bind("String", req.from.as_str()));
+    let to = format!("parseDateTimeBestEffort({}, {tz})", p.bind("String", req.to.as_str()));
+    let db = &app.ch.db;
+    let sql = format!(
+        "SELECT toString(r.visit_id) AS visit, toString(r.started) AS started, r.seconds AS seconds, r.events AS events, r.bytes AS bytes, \
+         r.playable AS playable, r.pages AS pages, e.browser AS browser, e.os AS os, e.device AS device, e.country AS country, e.pageviews AS pageviews \
+         FROM (SELECT visit_id, min(ts_start) AS started, dateDiff('second', min(ts_start), max(ts_end)) AS seconds, sum(events) AS events, \
+         sum(size) AS bytes, max(has_snapshot) AS playable, groupUniqArray(10)(path) AS pages FROM {db}.replay_chunks \
+         WHERE website_id = {site} AND received_at >= {from} AND received_at < {to} GROUP BY visit_id) AS r \
+         LEFT JOIN (SELECT visit_id, any(browser) AS browser, any(os) AS os, any(device) AS device, any(country) AS country, \
+         countIf(kind = 'pageview') AS pageviews FROM {db}.events WHERE website_id = {site} AND ts >= {from} - INTERVAL 1 DAY AND ts < {to} + INTERVAL 1 DAY \
+         GROUP BY visit_id) AS e ON e.visit_id = r.visit_id ORDER BY r.started DESC LIMIT {}",
+        req.limit.unwrap_or(100).clamp(1, 1000)
+    );
+    match run(&app, sql, p.0).await {
+        Ok(reply) => Json(shape(reply)).into_response(),
+        Err(r) => r,
+    }
+}
+
+#[derive(Deserialize)]
+pub struct ReplayReq {
+    website: Uuid,
+    visit: Uuid,
+}
+
+/// One recording: every rrweb event of the visit, in order, ready to hand
+/// to a player.
+pub async fn replay(State(app): State<Arc<App>>, headers: HeaderMap, Json(req): Json<ReplayReq>) -> Response {
+    if !authorised(&app, &headers) {
+        return deny();
+    }
+    if !app.registry.has_site(&req.website) {
+        return invalid(bad("unknown website"));
+    }
+    let mut p = Params::default();
+    let sql = format!(
+        "SELECT data, has_snapshot FROM {}.replay_chunks WHERE website_id = {} AND visit_id = {} ORDER BY ts_start, received_at LIMIT 2000",
+        app.ch.db,
+        p.bind("UUID", req.website.to_string()),
+        p.bind("UUID", req.visit.to_string())
+    );
+    let reply = match run(&app, sql, p.0).await {
+        Ok(r) => r,
+        Err(r) => return r,
+    };
+    let chunks = reply["data"].as_array().cloned().unwrap_or_default();
+    if chunks.is_empty() {
+        return (StatusCode::NOT_FOUND, Json(json!({"error": "no recording for that visit"}))).into_response();
+    }
+    // Each chunk is already a JSON array of events: join them into one
+    // array without parsing what is inside.
+    let playable = chunks.iter().any(|c| c["has_snapshot"].as_u64() == Some(1));
+    let mut body = format!("{{\"visit\":\"{}\",\"chunks\":{},\"playable\":{playable},\"events\":[", req.visit, chunks.len());
+    let mut first = true;
+    for chunk in &chunks {
+        let inner = chunk["data"].as_str().unwrap_or("[]").trim();
+        let inner = inner.strip_prefix('[').and_then(|s| s.strip_suffix(']')).unwrap_or("");
+        if inner.is_empty() {
+            continue;
+        }
+        if !first {
+            body.push(',');
+        }
+        body.push_str(inner);
+        first = false;
+    }
+    body.push_str("]}");
+    ([(axum::http::header::CONTENT_TYPE, "application/json")], body).into_response()
+}

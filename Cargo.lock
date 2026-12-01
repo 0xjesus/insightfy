@@ -858,6 +858,7 @@ dependencies = [
  "bytes",
  "chrono",
  "dashmap",
+ "flate2",
  "maxminddb",
  "mimalloc",
  "percent-encoding",

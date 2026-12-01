@@ -14,6 +14,7 @@ mod limit;
 mod metrics;
 mod query;
 mod registry;
+mod replay;
 mod session;
 mod writer;
 
@@ -35,15 +36,32 @@ use tower_http::cors::{Any, CorsLayer};
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 const TRACKER: &str = include_str!("../../../tracker/insightfy.js");
+/// rrweb's record build followed by the recorder that drives it. The `;`
+/// between them matters: without it the second file's opening parenthesis
+/// is read as a call on the first.
+const RECORDER: &str = concat!(include_str!("../../../tracker/vendor/rrweb-record.min.js"), "\n;\n", include_str!("../../../tracker/recorder.js"));
+const HEATMAP: &str = include_str!("../../../tracker/heatmap.js");
 
 async fn tracker() -> Response {
+    script(TRACKER)
+}
+
+async fn recorder() -> Response {
+    script(RECORDER)
+}
+
+async fn heatmap_helper() -> Response {
+    script(HEATMAP)
+}
+
+fn script(source: &'static str) -> Response {
     (
         [
             (header::CONTENT_TYPE, HeaderValue::from_static("application/javascript; charset=utf-8")),
             (header::CACHE_CONTROL, HeaderValue::from_static("public, max-age=3600")),
             (header::ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*")),
         ],
-        TRACKER,
+        source,
     )
         .into_response()
 }
@@ -153,6 +171,7 @@ async fn run() -> Result<(), String> {
         sessions: session::Sessions::new(&cfg.secret, cfg.ingest.visit_timeout_secs),
         limiter: limit::RateLimiter::new(cfg.ingest.rate_limit_per_minute),
         geo,
+        clients: enrich::ClientCache::new(),
         writer,
         metrics,
         ch,
@@ -212,6 +231,8 @@ async fn run() -> Result<(), String> {
         .route("/api/batch", post(ingest::send_many))
         .route("/v1/events", post(ingest::events_native))
         .layer(DefaultBodyLimit::max(512 * 1024))
+        // A recording's first chunk holds the whole page.
+        .route("/v1/replay", post(replay::ingest_chunk).layer(DefaultBodyLimit::max(8 * 1024 * 1024)))
         .layer(cors);
     let read = Router::new()
         .route("/v1/query", post(query::query))
@@ -220,6 +241,8 @@ async fn run() -> Result<(), String> {
         .route("/v1/reports/frustration", post(query::frustration))
         .route("/v1/reports/intent", post(query::intent))
         .route("/v1/reports/heatmap", post(query::heatmap))
+        .route("/v1/reports/replays", post(query::replays))
+        .route("/v1/reports/replay", post(query::replay))
         .route("/v1/admin/websites", get(admin::list_websites).post(admin::put_website))
         .route("/v1/admin/websites/{id}", axum::routing::delete(admin::delete_website))
         .route("/v1/admin/keys", get(admin::list_keys).post(admin::create_key))
@@ -229,6 +252,8 @@ async fn run() -> Result<(), String> {
         .merge(collect)
         .merge(read)
         .route("/t.js", get(tracker))
+        .route("/r.js", get(recorder))
+        .route("/heatmap.js", get(heatmap_helper))
         .route("/health", get(health))
         .route("/metrics", get(prometheus))
         .with_state(app.clone());

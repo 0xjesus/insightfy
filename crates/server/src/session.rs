@@ -33,22 +33,31 @@ pub struct Sessions {
     visits: DashMap<Uuid, Visit>,
     timeout_ms: i64,
     secret: Vec<u8>,
+    /// HMAC's two keyed hash states, prepared once: signing a token then
+    /// costs two short hashes instead of four.
+    mac_inner: Sha256,
+    mac_outer: Sha256,
 }
 
 /// Events dated this far from the clock are backfill; their visit is derived
 /// from the timestamp instead of from live state.
 const LIVE_WINDOW_MS: i64 = 5 * 60 * 1000;
 
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
+fn push_hex(out: &mut String, bytes: &[u8]) {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    for b in bytes {
+        out.push(DIGITS[(b >> 4) as usize] as char);
+        out.push(DIGITS[(b & 15) as usize] as char);
+    }
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
-/// HMAC-SHA256 (RFC 2104).
-fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
+/// The inner and outer hash states of HMAC-SHA256 (RFC 2104) for a key,
+/// each already fed its padded key block.
+fn hmac_states(key: &[u8]) -> (Sha256, Sha256) {
     let mut block = [0u8; 64];
     if key.len() > 64 {
         block[..32].copy_from_slice(&Sha256::digest(key));
@@ -57,9 +66,15 @@ fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
     }
     let mut inner = Sha256::new();
     inner.update(block.map(|b| b ^ 0x36));
-    inner.update(message);
     let mut outer = Sha256::new();
     outer.update(block.map(|b| b ^ 0x5c));
+    (inner, outer)
+}
+
+#[cfg(test)]
+fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
+    let (mut inner, mut outer) = hmac_states(key);
+    inner.update(message);
     outer.update(inner.finalize());
     outer.finalize().into()
 }
@@ -75,7 +90,8 @@ fn uuid_from(hash: &[u8]) -> Uuid {
 
 impl Sessions {
     pub fn new(secret: &str, timeout_secs: i64) -> Self {
-        Self { visits: DashMap::with_capacity(4096), timeout_ms: timeout_secs * 1000, secret: secret.as_bytes().to_vec() }
+        let (mac_inner, mac_outer) = hmac_states(secret.as_bytes());
+        Self { visits: DashMap::with_capacity(4096), timeout_ms: timeout_secs * 1000, secret: secret.as_bytes().to_vec(), mac_inner, mac_outer }
     }
 
     pub fn visitor(&self, website: &Uuid, ip: &str, user_agent: &str, ts_ms: i64) -> Uuid {
@@ -112,17 +128,28 @@ impl Sessions {
     /// A token a client can hand back to continue its visit on any instance
     /// or after a restart: `v1.<visitor>.<visit>.<last seen ms>.<signature>`.
     pub fn token(&self, visitor: &Uuid, visit: &Uuid, last_seen_ms: i64) -> String {
-        let body = format!("v1.{}.{}.{last_seen_ms}", visitor.simple(), visit.simple());
-        let sig = hmac_sha256(&self.secret, body.as_bytes());
-        format!("{body}.{}", hex(&sig[..16]))
+        use std::fmt::Write;
+        let mut token = String::with_capacity(120);
+        let mut buf = [0u8; 32];
+        token.push_str("v1.");
+        token.push_str(visitor.simple().encode_lower(&mut buf));
+        token.push('.');
+        token.push_str(visit.simple().encode_lower(&mut buf));
+        token.push('.');
+        let _ = write!(token, "{last_seen_ms}");
+        let sig = self.sign(token.as_bytes());
+        token.push('.');
+        push_hex(&mut token, &sig[..16]);
+        token
     }
 
     /// The visit a token names, when its signature is ours and it belongs
     /// to this visitor. Returns `(visit, last seen ms)`.
     pub fn read_token(&self, token: &str, visitor: &Uuid) -> Option<(Uuid, i64)> {
         let (body, sig) = token.trim().rsplit_once('.')?;
-        let expected = hmac_sha256(&self.secret, body.as_bytes());
-        if !constant_time_eq(sig.as_bytes(), hex(&expected[..16]).as_bytes()) {
+        let mut expected = String::with_capacity(32);
+        push_hex(&mut expected, &self.sign(body.as_bytes())[..16]);
+        if !constant_time_eq(sig.as_bytes(), expected.as_bytes()) {
             return None;
         }
         let mut parts = body.split('.');
@@ -132,6 +159,14 @@ impl Sessions {
         let visit = parts.next()?.parse::<Uuid>().ok()?;
         let last_seen = parts.next()?.parse::<i64>().ok()?;
         Some((visit, last_seen))
+    }
+
+    fn sign(&self, message: &[u8]) -> [u8; 32] {
+        let mut inner = self.mac_inner.clone();
+        inner.update(message);
+        let mut outer = self.mac_outer.clone();
+        outer.update(inner.finalize());
+        outer.finalize().into()
     }
 
     /// `known` is what a valid token says: the visit this visitor was in and
@@ -286,7 +321,9 @@ mod tests {
     #[test]
     fn hmac_matches_the_rfc_4231_test_vector() {
         let mac = hmac_sha256(b"Jefe", b"what do ya want for nothing?");
-        assert_eq!(hex(&mac), "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843");
+        let mut hex = String::new();
+        push_hex(&mut hex, &mac);
+        assert_eq!(hex, "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843");
     }
 
     #[test]
@@ -339,5 +376,49 @@ mod tests {
         assert_eq!(resumed.visit, visit_a);
         assert!(!resumed.new_link, "the identity link is remembered too");
         assert_eq!(after.restore("not\ta\tsnapshot\n\n", T0), 0);
+    }
+}
+
+#[cfg(test)]
+mod cost {
+    //! Not a test of behaviour: prints what each per-event step costs.
+    //! `cargo test --release -p insightfy cost -- --ignored --nocapture`
+    use super::*;
+    use crate::{clock, enrich, limit::RateLimiter};
+    use std::{hint::black_box, time::Instant};
+
+    fn time(name: &str, mut f: impl FnMut(u64)) {
+        const N: u64 = 400_000;
+        for i in 0..20_000 {
+            f(i);
+        }
+        let t = Instant::now();
+        for i in 0..N {
+            f(i);
+        }
+        println!("{name:34} {:>7.0} ns", t.elapsed().as_nanos() as f64 / N as f64);
+    }
+
+    #[test]
+    #[ignore]
+    fn per_event_steps() {
+        let s = Sessions::new("0123456789abcdef0123456789abcdef", 1800);
+        let site = Uuid::from_u128(7);
+        let ua = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Mobile/15E148 Safari/604.1";
+        let now = clock::now_ms();
+        let visitor = s.visitor(&site, "189.203.10.7", ua, now);
+        let visit = s.resolve(visitor, now, now, "", None).visit;
+        let limiter = RateLimiter::new(3000);
+        time("visitor hash", |i| { black_box(s.visitor(&site, "189.203.10.7", ua, now + i as i64)); });
+        time("resolve visit", |_| { black_box(s.resolve(visitor, now, now, "", None).visit); });
+        time("visit token", |i| { black_box(s.token(&visitor, &visit, now + i as i64)); });
+        time("rate limiter", |i| { black_box(limiter.allow("189.203.10.7", 0, now + i as i64)); });
+        time("classify traffic", |_| { black_box(enrich::classify(black_box(ua))); });
+        time("parse user agent", |_| { black_box(enrich::parse_ua(black_box(ua), "390x844")); });
+        let cache = enrich::ClientCache::new();
+        time("  both, from the cache", |_| { black_box(cache.get(black_box(ua), "390x844")); });
+        time("split url + campaign", |_| { let u = enrich::split_url(black_box("/?utm_source=meta&utm_medium=paid_social&utm_campaign=launch&fbclid=IwAR0x")); black_box(enrich::campaign(&u.query)); });
+        time("format timestamp", |i| { black_box(clock::fmt_ts(now + i as i64)); });
+        time("event id (uuid v7)", |_| { black_box(Uuid::now_v7()); });
     }
 }

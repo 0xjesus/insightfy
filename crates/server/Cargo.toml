@@ -10,6 +10,7 @@ aho-corasick = "1.1.5"
 axum = { version = "0.8.9", features = ["http2"] }
 bytes = "1.12.2"
 dashmap = "6.2.1"
+flate2 = "1.1.11"
 maxminddb = "0.33.0"
 mimalloc = "0.1.52"
 percent-encoding = "2.3.2"

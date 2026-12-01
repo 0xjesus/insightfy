@@ -182,6 +182,37 @@ pub fn parse_ua(ua: &str, screen: &str) -> Client {
     Client { browser, os, device }
 }
 
+/// Traffic type and browser of a request, remembered per user agent and
+/// screen. A site sees the same few hundred user agents over and over, and
+/// working one out costs more than everything else done per event.
+pub struct ClientCache {
+    seen: dashmap::DashMap<u64, (Traffic, Client)>,
+    hasher: std::hash::RandomState,
+}
+
+/// Past this many distinct user agents the cache starts again.
+const CACHE_LIMIT: usize = 50_000;
+
+impl ClientCache {
+    pub fn new() -> Self {
+        Self { seen: dashmap::DashMap::new(), hasher: std::hash::RandomState::new() }
+    }
+
+    pub fn get(&self, user_agent: &str, screen: &str) -> (Traffic, Client) {
+        use std::hash::BuildHasher;
+        let key = self.hasher.hash_one((user_agent, screen));
+        if let Some(hit) = self.seen.get(&key) {
+            return *hit;
+        }
+        let fresh = (classify(user_agent), parse_ua(user_agent, screen));
+        if self.seen.len() >= CACHE_LIMIT {
+            self.seen.clear();
+        }
+        self.seen.insert(key, fresh);
+        fresh
+    }
+}
+
 // ───────────────────────────── URL parts ─────────────────────────────
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -336,6 +367,16 @@ mod tests {
         assert_eq!(parse_ua(ipad, "820x1180").device, "tablet");
         let edge = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0";
         assert_eq!(parse_ua(edge, "").browser, "edge");
+    }
+
+    #[test]
+    fn the_cache_answers_what_a_fresh_look_would() {
+        let cache = ClientCache::new();
+        for (ua, screen) in [(CHROME_WIN, "1920x1080"), (CHROME_WIN, "1366x768"), (SAFARI_IOS, "390x844"), ("curl/8.5.0", ""), ("", "")] {
+            let expected = (classify(ua), parse_ua(ua, screen));
+            assert_eq!(cache.get(ua, screen), expected, "first look: {ua}");
+            assert_eq!(cache.get(ua, screen), expected, "from the cache: {ua}");
+        }
     }
 
     #[test]

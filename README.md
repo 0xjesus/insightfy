@@ -9,13 +9,14 @@ Insightfy is a self-hosted web and product analytics backend: one Rust binary th
 | Collection | `POST /api/send` (one event per request, `{type, payload}` envelope), `POST /api/batch` (an array of those, up to 500) and `POST /v1/events` (native, batched). Events are queued in memory and written to ClickHouse in batches. |
 | Visitors | No cookies and no local storage. A visitor is a keyed SHA-256 of site, address, user agent and month. The address is not stored. A visit ends after 30 minutes without events. A client that keeps its own id (an app installation) sends it as `anonymous_id`, and that id identifies the visitor instead. Live visits are saved to disk every 30 seconds and restored on start, and every response carries a signed visit token that any instance accepts to continue the visit. |
 | Captured by the tracker | Pageviews (including single-page navigation), every click with its element, active time and scroll depth per page, rage clicks, dead clicks, JavaScript errors, web vitals, custom events, identify. |
+| Session recording | An optional recorder (`/r.js`) sends what happened on the page as rrweb events, gzipped; they are stored per visit and handed back in order for a player. What a person types is never recorded. |
 | Place | Country, region and city from a local GeoIP database file (`ingest.geo_db`), or from the proxy's headers when they say the country. The address is looked up in memory and not stored. |
 | Bots and AI agents | Classified by user agent as `human`, `bot`, `ai_agent` or `automation`, stored with the rule that matched. They are kept and labelled by default; `drop_bots` discards them. |
 | Rejected events | Written to `failed_events` with the stage and the reason. One malformed event in a batch does not reject the others. |
 | ClickHouse outages | A batch that fails three retries is written to the spool directory and replayed every 15 seconds. Each batch carries a deduplication token, so a replay does not store rows twice. |
 | Rate limit | Each address may send `ingest.rate_limit_per_minute` events a minute (3,000 by default); beyond it the answer is `429`. Requests with an API key are not limited. |
 | Backpressure | The queue between the handlers and the writer is bounded (`queue_capacity`). When it is full the endpoints answer `503` with `Retry-After`. A batch is admitted whole or not at all, so a `503` can be retried without storing events twice. |
-| Queries | `POST /v1/query` (metrics by dimensions, filters, time granularity) and five reports: overview, funnel, frustration, intent, heatmap. Values from the caller travel to ClickHouse as bound parameters. A query the hourly rollup can answer is read from it instead of scanning the events. |
+| Queries | `POST /v1/query` (metrics by dimensions, filters, time granularity) and seven reports: overview, funnel, frustration, intent, heatmap, the list of recordings and one recording. Values from the caller travel to ClickHouse as bound parameters. A query the hourly rollup can answer is read from it instead of scanning the events. |
 | Administration | Websites and API keys can be added and removed through the admin API while the server runs; every instance picks the change up within 10 seconds. |
 | Operations | `GET /health`, `GET /metrics` (Prometheus text format), graceful shutdown that flushes the queue. |
 
@@ -57,6 +58,40 @@ The tracker is served at `/t.js`. It reads these attributes from its own `<scrip
 JavaScript API: `insightfy.track(name, props)`, `insightfy.identify(id, traits)`, `insightfy.pageview()`, `insightfy.flush()`, `insightfy.disable()`, `insightfy.enable()`.
 
 An element with `data-insightfy-event="name"` sends a custom event when clicked, with every `data-insightfy-event-*` attribute as a property. Clicks inside an element with `data-insightfy-ignore` are not recorded. The tracker never reads the value of an input, a textarea or a select.
+
+## Session recorder
+
+Add it next to the tracker. It is separate because it is heavier (81 KB, of which 78 KB are rrweb's record build) and optional:
+
+```html
+<script defer src="https://your-insightfy-host/r.js"
+        data-website-id="00000000-0000-0000-0000-000000000000"></script>
+```
+
+| Attribute | Default | Usage |
+|---|---|---|
+| `data-website-id` | required | Same id as the tracker's. |
+| `data-host` | origin of the script | Base URL of the collector. |
+| `data-domains` | any | Comma-separated hostnames on which it records. |
+| `data-sample` | `100` | Percentage of page loads recorded. `20` records one in five. |
+| `data-mask-text` | `false` | `true` replaces all text with asterisks. |
+| `data-block` | `[data-insightfy-block]` | CSS selector of elements that are not recorded at all. |
+| `data-max-minutes` | `30` | Recording stops after this long on one page. |
+| `data-do-not-track` | `false` | `true` records nothing when the browser has Do Not Track on. |
+
+Inputs are always masked. The snapshot of the page is sent one second after loading, then changes every five seconds or 200 events, gzipped when the browser supports `CompressionStream`. In one recorded session of 18 seconds on a page with constant animation, 1,688 events were 1.81 MB of JSON, 207 KB gzipped.
+
+Recordings are kept 30 days (the `TTL` of `replay_chunks` in the schema). To play one, give the `events` of `/v1/reports/replay` to rrweb's `Replayer` (`@rrweb/replay`) or to `rrweb-player`. Insightfy does not include a player.
+
+## Drawing a heatmap
+
+`/heatmap.js` is a helper for the points of `/v1/reports/heatmap`. Put a `<canvas>` over a picture of the page or screen, with the picture's size, and call:
+
+```js
+insightfyHeatmap.draw(canvas, points, { radius: 30, opacity: 0.75 });
+```
+
+It needs nothing else. The picture is yours to provide: a screenshot, or the page itself in an iframe.
 
 ## Sending events from a backend
 
@@ -130,6 +165,8 @@ Granularity: `hour`, `day`, `week` (starting Monday), `month`. `limit` defaults 
 | `POST /v1/reports/funnel` | `steps`: 2 to 12 of `{kind, name, path}`; `window_seconds` (default 86400) | Visitors that reached each step, share of the first step, drop from the previous one. |
 | `POST /v1/reports/frustration` | none | The 50 elements with most rage and dead clicks, and how many visits were frustrated. A visit is frustrated when rage clicks × 2 + errors × 2 + dead clicks reaches 3. |
 | `POST /v1/reports/intent` | none | Visits by intent. Low: under 5 seconds or no interaction. High: 2 or more interactions and either a custom event or 3 pageviews. Medium: the rest. |
+| `POST /v1/reports/replays` | only `website`, `from`, `to`, `timezone`, `limit` (default 100) | The recorded visits of the period, newest first: `visit`, start, seconds, events, bytes, pages, whether it is `playable` (it has a full snapshot) and the visitor's browser, OS, device and country. |
+| `POST /v1/reports/replay` | `website`, `visit` | Every rrweb event of that visit, in order, as `events`. |
 | `POST /v1/reports/heatmap` | `path`: the page or screen; `grid` (default 100, cells per side) | Up to 5,000 points `{x, y, n}` where `x` and `y` are fractions of the page or screen (0 to 1) and `n` the clicks there, plus total clicks, visits and the three most common sizes. Use `filters` to keep one kind of event, for example `{"field": "name", "value": "tap"}`. |
 
 ## Admin API
@@ -183,6 +220,7 @@ Websites and keys defined in the config file cannot be changed through the API.
 - `identity_links`: which visitor ids belong to which identified person.
 - `events_hourly`: an hourly rollup fed by a materialized view.
 - `websites` and `api_keys`: what the admin API created.
+- `replay_chunks`: session recordings, one row per chunk the recorder sent.
 
 ## GeoIP database
 
@@ -197,7 +235,8 @@ The file is read once at start; replace it and restart to update. The DB-IP city
 
 - **More than one instance.** Visit state is in each process's memory. A client that sends the visit token back (the tracker does within a page, an app can always) continues its visit on any instance. A multi-page website starts each page without the token, so behind a load balancer route each address to the same instance, or the same visitor gets one visit per instance.
 - **The rate limit is per instance**, in memory, and counts per address: many people behind one address (an office, a mobile carrier) share one allowance. Raise or disable it if that is your traffic.
-- **No session recording.** The heatmap report returns points; drawing them over a picture of the page or screen is the client's job. In an app the points are relative to the screen, not to scrolled content.
+- **Recordings are of web pages only.** There is no recorder for apps. Canvas contents and web fonts are not captured. The last chunk of a page is lost when it is over 60 KB at the moment the person leaves, because a browser will not finish a larger request while unloading; that is at most the last five seconds.
+- **A heatmap needs a picture you provide.** The report returns points and `/heatmap.js` draws them; the screenshot or page under them is not stored. Positions are relative to whatever surface the client reports: a web page reports the whole document, so they follow the content; an app that reports the screen gets positions on the screen, not in scrolled content.
 - **Dead clicks need a few seconds.** The tracker learns what changes by itself on a page while nobody touches it. Until it has seen an animation three times, that animation counts as a response and the click is not reported. A click whose only effect is on an element that also animates by itself, away from what was clicked, is reported as dead.
 - **Reports always scan the events.** Only `/v1/query` uses the hourly rollup.
 
@@ -215,6 +254,8 @@ In the last row the collector accepted events faster than ClickHouse wrote them:
 
 On disk, 30,000 of these events took 34.7 bytes each after `OPTIMIZE … FINAL`. The traffic is synthetic and repetitive, so real events will take more.
 
+The 1-core row was measured again on 2026-12-01 with everything added since (GeoIP lookup, rate limit, visit tokens), two runs of 20 seconds: 62,996 and 68,435 events stored per second.
+
 To measure your own setup:
 
 ```bash
@@ -227,3 +268,5 @@ The generator sends `example.com` as hostname, so the site must allow it (or hav
 ## License
 
 MIT. See [LICENSE](LICENSE).
+
+The recorder bundles rrweb's record build (`tracker/vendor/rrweb-record.min.js`, version 2.2.2), also MIT; its licence is in [tracker/vendor/rrweb-LICENSE.txt](tracker/vendor/rrweb-LICENSE.txt).

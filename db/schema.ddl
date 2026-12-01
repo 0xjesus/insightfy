@@ -131,6 +131,30 @@ ENGINE = ReplacingMergeTree(linked_at)
 ORDER BY (website_id, visitor_id, distinct_id)
 ;;
 
+-- Session recordings: each row is one chunk of rrweb events as the browser
+-- sent it. `data` is the JSON array of those events.
+CREATE TABLE IF NOT EXISTS {db}.replay_chunks
+(
+    website_id   UUID,
+    visit_id     UUID,
+    visitor_id   UUID,
+    received_at  DateTime64(3, 'UTC'),
+    ts_start     DateTime64(3, 'UTC'),
+    ts_end       DateTime64(3, 'UTC'),
+    events       UInt32,
+    -- 1 when the chunk holds a full snapshot of the page; a recording
+    -- without one cannot be played.
+    has_snapshot UInt8,
+    size         UInt32,
+    path         String,
+    data         String CODEC(ZSTD(6))
+)
+ENGINE = MergeTree
+PARTITION BY toYYYYMM(received_at)
+ORDER BY (website_id, visit_id, ts_start)
+TTL toDateTime(received_at) + INTERVAL 30 DAY
+;;
+
 -- Websites and API keys created through the admin API. The ones in the
 -- config file are not stored here. A row with deleted = 1 removes it.
 CREATE TABLE IF NOT EXISTS {db}.websites

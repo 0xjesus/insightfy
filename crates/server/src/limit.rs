@@ -4,6 +4,7 @@
 //! refills continuously.
 
 use dashmap::DashMap;
+use std::hash::{BuildHasher, RandomState};
 
 struct Bucket {
     tokens: f64,
@@ -11,14 +12,17 @@ struct Bucket {
 }
 
 pub struct RateLimiter {
-    buckets: DashMap<String, Bucket>,
+    /// Keyed by a hash of the address: no string is copied per request,
+    /// and the address itself is not kept.
+    buckets: DashMap<u64, Bucket>,
+    hasher: RandomState,
     per_minute: f64,
 }
 
 impl RateLimiter {
     /// `per_minute` of 0 disables the limit.
     pub fn new(per_minute: u32) -> Self {
-        Self { buckets: DashMap::new(), per_minute: f64::from(per_minute) }
+        Self { buckets: DashMap::new(), hasher: RandomState::new(), per_minute: f64::from(per_minute) }
     }
 
     /// Takes `events` from the address's allowance. False when there is not
@@ -27,7 +31,7 @@ impl RateLimiter {
         if self.per_minute == 0.0 {
             return true;
         }
-        let mut bucket = self.buckets.entry(address.to_string()).or_insert(Bucket { tokens: self.per_minute, updated_ms: now_ms });
+        let mut bucket = self.buckets.entry(self.hasher.hash_one(address)).or_insert(Bucket { tokens: self.per_minute, updated_ms: now_ms });
         let elapsed = (now_ms - bucket.updated_ms).max(0) as f64;
         bucket.tokens = (bucket.tokens + elapsed * self.per_minute / 60_000.0).min(self.per_minute);
         bucket.updated_ms = now_ms;
