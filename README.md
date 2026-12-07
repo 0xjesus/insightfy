@@ -53,9 +53,10 @@ The tracker is served at `/t.js`. It reads these attributes from its own `<scrip
 | `data-autocapture` | `true` | `false` stops recording every click and dead click. Named events and rage clicks are still sent. |
 | `data-before-send` | none | Name of a global function `(kind, event)` that returns the event to send, or a falsy value to drop it. |
 | `data-do-not-track` | `false` | `true` makes the tracker send nothing when the browser has Do Not Track on. |
+| `data-anonymous` | `false` | `true` counts the visitor without consent: no person id is sent and `identify` waits, the server cuts the address to its network (IPv4 /24, IPv6 /48) before the place lookup and the visitor hash, and that hash changes every day. Those events have `source = anonymous`. `insightfy.consent(true)` switches to a full visit (it sends the pending identify and counts the page again); `consent(false)` goes back. |
 | `data-expose-as` | none | A global name. The tracker also publishes `track` and `identify` as `window[name]`, for a site whose code already calls another analytics global. |
 
-JavaScript API: `insightfy.track(name, props)`, `insightfy.identify(id, traits)`, `insightfy.pageview()`, `insightfy.flush()`, `insightfy.disable()`, `insightfy.enable()`.
+JavaScript API: `insightfy.track(name, props)`, `insightfy.identify(id, traits)`, `insightfy.consent(granted)`, `insightfy.pageview()`, `insightfy.flush()`, `insightfy.disable()`, `insightfy.enable()`.
 
 An element with `data-insightfy-event="name"` sends a custom event when clicked, with every `data-insightfy-event-*` attribute as a property. Clicks inside an element with `data-insightfy-ignore` are not recorded. The tracker never reads the value of an input, a textarea or a select.
 

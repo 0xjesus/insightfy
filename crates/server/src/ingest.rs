@@ -113,6 +113,9 @@ pub struct Input {
     pub user_agent: Option<String>,
     /// The token a previous response handed out, if the client kept it.
     pub visit_token: String,
+    /// Counted without the person's consent: no person id, the address cut
+    /// to its network, a visitor hash that changes every day.
+    pub anonymous: bool,
 }
 
 pub struct Reject {
@@ -431,6 +434,22 @@ pub(crate) fn domain_allowed(site: &Website, host: &str) -> bool {
 
 /// Who sent this: the id the client keeps, when it sends one, or else the
 /// hash of address and browser.
+/// The network part of an address: the first three bytes of IPv4, the first
+/// 48 bits of IPv6. What is left is shared by everyone on that network.
+pub(crate) fn anonymize_ip(ip: &str) -> String {
+    match ip.trim().parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(v4)) => {
+            let [a, b, c, _] = v4.octets();
+            std::net::Ipv4Addr::new(a, b, c, 0).to_string()
+        }
+        Ok(std::net::IpAddr::V6(v6)) => {
+            let s = v6.segments();
+            std::net::Ipv6Addr::new(s[0], s[1], s[2], 0, 0, 0, 0, 0).to_string()
+        }
+        Err(_) => String::new(),
+    }
+}
+
 pub(crate) fn visitor_of(app: &App, website: &Uuid, ip: &str, user_agent: &str, anonymous_id: &str, ts_ms: i64) -> Result<Uuid, Reject> {
     let anonymous_id = anonymous_id.trim();
     if anonymous_id.is_empty() {
@@ -478,6 +497,11 @@ pub fn process(app: &App, ctx: &Ctx, inp: Input, slot: &mut Slot) -> Result<Outc
     if kind == "http_log" && !ctx.authed {
         return Err(Reject { stage: "auth", reason: "http_log needs an API key".into(), status: StatusCode::UNAUTHORIZED });
     }
+    // Without consent there is no person: an identify is dropped, ids are ignored.
+    let anonymous = inp.anonymous && !ctx.authed;
+    if anonymous && kind == "identify" {
+        return Ok(Outcome::Skipped);
+    }
     if kind == "identify" && inp.distinct_id.is_empty() {
         return Err(Reject::new("schema", "identify needs an id"));
     }
@@ -506,6 +530,8 @@ pub fn process(app: &App, ctx: &Ctx, inp: Input, slot: &mut Slot) -> Result<Outc
 
     // 4. Who is asking. A backend holding an API key may speak for a visitor.
     let ip = inp.ip.as_deref().filter(|_| ctx.authed).unwrap_or(&ctx.ip);
+    let network = if anonymous { anonymize_ip(ip) } else { String::new() };
+    let ip = if anonymous { network.as_str() } else { ip };
     let user_agent = inp.user_agent.as_deref().filter(|_| ctx.authed).unwrap_or(&ctx.user_agent);
     let (traffic, client) = app.clients.get(user_agent, &inp.screen);
     if !traffic.is_human() {
@@ -533,8 +559,12 @@ pub fn process(app: &App, ctx: &Ctx, inp: Input, slot: &mut Slot) -> Result<Outc
         if inp.referrer.trim().is_empty() || internal { ("", "") } else { (enrich::strip_www(&referrer.host), referrer.path.as_str()) };
 
     // 5. Visitor and visit.
-    let distinct_id = clip(inp.distinct_id.trim(), 100);
-    let visitor = visitor_of(app, &website, ip, user_agent, &inp.anonymous_id, ts_ms)?;
+    let distinct_id = if anonymous { "" } else { clip(inp.distinct_id.trim(), 100) };
+    let visitor = if anonymous {
+        app.sessions.visitor_daily(&website, ip, user_agent, ts_ms)
+    } else {
+        visitor_of(app, &website, ip, user_agent, &inp.anonymous_id, ts_ms)?
+    };
     // Where it was clicked: from the element, or from numeric x, y, w, h
     // properties, which is how an app reports a tap.
     let point = if inp.el.w > 0 && inp.el.h > 0 {
@@ -563,7 +593,7 @@ pub fn process(app: &App, ctx: &Ctx, inp: Input, slot: &mut Slot) -> Result<Outc
         kind,
         name: clip(inp.name.trim(), 100),
         tag: clip(inp.tag.trim(), 50),
-        source: if ctx.authed { "server" } else { "browser" },
+        source: if ctx.authed { "server" } else if anonymous { "anonymous" } else { "browser" },
         hostname: clip(&hostname, 255),
         path: clip(&url.path, 1000),
         query: clip(&url.query, 1000),
@@ -671,6 +701,8 @@ struct SendPayload {
     id: String,
     /// Kept by the client, e.g. per app installation. Sent as `anonymousId`.
     anonymous_id: String,
+    /// Counted without consent (see `Input::anonymous`).
+    anonymous: bool,
     /// Unix seconds.
     timestamp: Option<f64>,
     data: Option<Map<String, Value>>,
@@ -704,6 +736,7 @@ fn single_to_input(body: SendBody) -> Result<Input, Reject> {
         tag: p.tag,
         distinct_id: p.id,
         anonymous_id: p.anonymous_id,
+        anonymous: p.anonymous,
         // Error payloads carry milliseconds, the rest seconds.
         ts_ms: p.timestamp.map(|t| if body.kind == "error" { t as i64 } else { (t * 1000.0) as i64 }),
         ip: p.ip,
@@ -868,6 +901,10 @@ struct Batch {
     /// present it identifies the visitor instead of address and browser.
     #[serde(default)]
     anonymous_id: String,
+    /// Counted without consent: no person id, the address cut to its
+    /// network, a visitor that changes every day.
+    #[serde(default)]
+    anonymous: bool,
     /// The sender's clock when the batch left, in ms. With it the server
     /// places each event on its own clock, whatever the device's is set to.
     sent_at: Option<i64>,
@@ -981,6 +1018,7 @@ pub async fn events_native(
                     distinct_id: pick(ev.id, &batch.id),
                     anonymous_id: batch.anonymous_id.clone(),
                     visit_token: batch.visit_token.clone(),
+                    anonymous: batch.anonymous,
                     ts_ms: server_time(ev.ts, batch.sent_at, ctx.now_ms, ctx.authed),
                     props: ev.props,
                     el: ev.el.unwrap_or_default(),
@@ -1053,6 +1091,13 @@ mod tests {
         assert_eq!(revenue_of(&obj(json!({"revenue": "49", "currency": "USD"}))).unwrap(), Some((49.0, "USD".into())));
         assert_eq!(revenue_of(&obj(json!({"revenue": 10}))).unwrap(), None);
         assert!(revenue_of(&obj(json!({"revenue": 1e15, "currency": "USD"}))).is_err());
+    }
+
+    #[test]
+    fn an_anonymous_address_keeps_only_its_network() {
+        assert_eq!(anonymize_ip("189.203.45.67"), "189.203.45.0");
+        assert_eq!(anonymize_ip(" 2806:2f0:9021:4a1b:1:2:3:4 "), "2806:2f0:9021::");
+        assert_eq!(anonymize_ip("not an address"), "");
     }
 
     #[test]

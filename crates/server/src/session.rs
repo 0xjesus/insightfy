@@ -105,6 +105,21 @@ impl Sessions {
         uuid_from(&h.finalize())
     }
 
+    /// A visitor counted without consent: the address is cut to its network
+    /// (`anonymize_ip`) by the caller and the hash changes every day, so the
+    /// same person is a new visitor tomorrow and nothing ties the days together.
+    pub fn visitor_daily(&self, website: &Uuid, network: &str, user_agent: &str, ts_ms: i64) -> Uuid {
+        let mut h = Sha256::new();
+        h.update(&self.secret);
+        h.update(website.as_bytes());
+        h.update(b"anonymous-day");
+        h.update(ts_ms.div_euclid(86_400_000).to_le_bytes());
+        h.update((network.len() as u32).to_le_bytes());
+        h.update(network.as_bytes());
+        h.update(user_agent.as_bytes());
+        uuid_from(&h.finalize())
+    }
+
     /// A visitor known by an id the client generated and keeps (an app
     /// installation). An address would be the wrong key there: a phone
     /// changes network all day and shares its carrier's address with others.
@@ -265,6 +280,17 @@ mod tests {
         assert_ne!(a, s.visitor_from_id(&Uuid::from_u128(1), "f3a9c2d4e5b60718"));
         // It does not collide with the address-based id of anyone.
         assert_ne!(a, s.visitor(&SITE, "f3a9c2d4e5b60718", "", T0));
+    }
+
+    #[test]
+    fn an_anonymous_visitor_changes_every_day_and_differs_from_the_full_one() {
+        let s = sessions();
+        let site = Uuid::from_u128(7);
+        let day = 1_765_000_000_000;
+        let a = s.visitor_daily(&site, "203.0.113.0", "ua", day);
+        assert_eq!(a, s.visitor_daily(&site, "203.0.113.0", "ua", day + 60_000));
+        assert_ne!(a, s.visitor_daily(&site, "203.0.113.0", "ua", day + 86_400_000));
+        assert_ne!(a, s.visitor(&site, "203.0.113.0", "ua", day));
     }
 
     #[test]
