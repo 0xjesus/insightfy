@@ -13,6 +13,9 @@
   var domains = (attr('domains') || '').split(',').map(function (s) { return s.trim(); }).filter(Boolean);
   var autocapture = attr('autocapture') !== 'false';
   var hookName = attr('before-send');
+  // Counted without consent: the server gets no person id, cuts the address
+  // to its network and makes the visitor a new one every day.
+  var anonymous = attr('anonymous') === 'true';
   var disabled =
     (domains.length && domains.indexOf(location.hostname) < 0) ||
     w.name === 'insightfy.disabled' ||
@@ -35,7 +38,8 @@
       hostname: location.hostname,
       screen: w.screen.width + 'x' + w.screen.height,
       language: navigator.language,
-      id: person,
+      id: anonymous ? '' : person,
+      anonymous: anonymous || undefined,
       visit_token: visitToken,
       sent_at: Date.now(),
       events: queue.splice(0)
@@ -326,7 +330,24 @@
   // ── public API ──────────────────────────────────────────────────────────
   var api = {
     track: function (name, props) { push({ kind: 'custom', name: String(name), props: props || null }); },
-    identify: function (id, traits) { person = String(id || ''); if (person) push({ kind: 'identify', id: person, props: traits || null }); },
+    identify: function (id, traits) {
+      person = String(id || '');
+      if (person && !anonymous) push({ kind: 'identify', id: person, props: traits || null });
+    },
+    // The person accepted (true) or withdrew (false) consent. What is queued
+    // leaves under the old terms; with consent the page counts again as a
+    // full visit, so its funnel starts with this page.
+    consent: function (granted) {
+      if (!!granted === !anonymous) return;
+      flush(false);
+      anonymous = !granted;
+      visitToken = '';
+      if (!anonymous) {
+        if (person) push({ kind: 'identify', id: person, props: null });
+        lastUrl = '';
+        pageview();
+      }
+    },
     pageview: function () { lastUrl = ''; pageview(); },
     flush: function () { flush(false); },
     disable: function () { disabled = true; queue = []; },
