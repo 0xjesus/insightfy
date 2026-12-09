@@ -201,6 +201,17 @@ PARTITION BY toYYYYMM(hour)
 ORDER BY (website_id, hour, kind, traffic_type, hostname, path)
 ;;
 
+-- A batch is sent again when its reply was lost, with the token it had the
+-- first time. `events` drops the repeat; without a window of their own the
+-- rollup would count it once more per attempt, and a recording would hold
+-- the chunk twice. As ALTERs, so that installations made before this get it.
+ALTER TABLE {db}.events_hourly MODIFY SETTING non_replicated_deduplication_window = 1000
+;;
+ALTER TABLE {db}.replay_chunks MODIFY SETTING non_replicated_deduplication_window = 1000
+;;
+ALTER TABLE {db}.failed_events MODIFY SETTING non_replicated_deduplication_window = 1000
+;;
+
 CREATE MATERIALIZED VIEW IF NOT EXISTS {db}.events_hourly_mv TO {db}.events_hourly AS
 SELECT
     website_id,

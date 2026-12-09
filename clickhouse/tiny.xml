@@ -1,0 +1,84 @@
+<!-- For a server with 2 GB shared with other services and little traffic
+     (thousands of events a day, not per second). Use it instead of
+     small.xml, with tiny-users.xml in /etc/clickhouse-server/users.d/.
+
+     Lower limits than small.xml do not make a report fail: tiny-users.xml
+     lets a large GROUP BY or ORDER BY spill to disk past a threshold, so
+     such a query gets slower instead of running out of memory. -->
+<clickhouse>
+    <!-- The binary is about 700 MB. Locking it in memory, or reading it all
+         at start to check its checksum, keeps it resident; without that the
+         kernel loads only the code that runs, and can drop it under
+         pressure. -->
+    <mlock_executable>false</mlock_executable>
+    <skip_binary_checksum_checks>true</skip_binary_checksum_checks>
+    <max_server_memory_usage>450000000</max_server_memory_usage>
+    <mark_cache_size>33554432</mark_cache_size>
+    <index_mark_cache_size>16777216</index_mark_cache_size>
+    <uncompressed_cache_size>0</uncompressed_cache_size>
+    <mmap_cache_size>64</mmap_cache_size>
+    <compiled_expression_cache_size>16777216</compiled_expression_cache_size>
+    <query_condition_cache_size>16777216</query_condition_cache_size>
+    <!-- Insightfy sends at most clickhouse.max_concurrent_queries (8) reads
+         plus ingest.max_concurrent_flushes (4) writes at once. -->
+    <max_concurrent_queries>16</max_concurrent_queries>
+    <max_thread_pool_size>200</max_thread_pool_size>
+    <max_thread_pool_free_size>20</max_thread_pool_free_size>
+    <background_pool_size>2</background_pool_size>
+    <background_schedule_pool_size>2</background_schedule_pool_size>
+    <background_common_pool_size>2</background_common_pool_size>
+    <background_move_pool_size>1</background_move_pool_size>
+    <background_fetches_pool_size>1</background_fetches_pool_size>
+    <background_buffer_flush_schedule_pool_size>1</background_buffer_flush_schedule_pool_size>
+    <background_message_broker_schedule_pool_size>1</background_message_broker_schedule_pool_size>
+    <background_distributed_schedule_pool_size>1</background_distributed_schedule_pool_size>
+    <!-- The default writes every step of every query (level trace) to files
+         that rotate at 10 GB in all. Warnings and errors are what is read. -->
+    <logger>
+        <level>warning</level>
+        <size>10M</size>
+        <count>3</count>
+    </logger>
+    <!-- ClickHouse recomputes a few hundred figures about itself every
+         second. Once a minute is enough here, and it leaves an idle server
+         using about 40% less CPU. -->
+    <asynchronous_metrics_update_period_s>60</asynchronous_metrics_update_period_s>
+    <asynchronous_heavy_metrics_update_period_s>600</asynchronous_heavy_metrics_update_period_s>
+    <!-- Insightfy speaks HTTP to ClickHouse, and the health check uses the
+         native port. Nothing uses these three. -->
+    <mysql_port remove="1"/>
+    <postgresql_port remove="1"/>
+    <interserver_http_port remove="1"/>
+    <!-- lean.xml keeps these two logs. Without a limit they grow for as
+         long as the server runs; two weeks is what a small disk can give. -->
+    <query_log>
+        <database>system</database>
+        <table>query_log</table>
+        <partition_by>toYYYYMM(event_date)</partition_by>
+        <ttl>event_date + INTERVAL 14 DAY DELETE</ttl>
+        <flush_interval_milliseconds>7500</flush_interval_milliseconds>
+    </query_log>
+    <part_log>
+        <database>system</database>
+        <table>part_log</table>
+        <partition_by>toYYYYMM(event_date)</partition_by>
+        <ttl>event_date + INTERVAL 14 DAY DELETE</ttl>
+        <flush_interval_milliseconds>7500</flush_interval_milliseconds>
+    </part_log>
+    <merge_tree>
+        <!-- With the pool at 2 the default of 8 free threads is never met
+             and nothing would merge. -->
+        <number_of_free_entries_in_pool_to_execute_mutation>1</number_of_free_entries_in_pool_to_execute_mutation>
+        <number_of_free_entries_in_pool_to_lower_max_size_of_merge>1</number_of_free_entries_in_pool_to_lower_max_size_of_merge>
+        <number_of_free_entries_in_pool_to_execute_optimize_entire_partition>1</number_of_free_entries_in_pool_to_execute_optimize_entire_partition>
+        <!-- A merge that writes every column at once holds a buffer per
+             column, some 250 MB for the events table. One column at a time
+             needs a fraction of that, whatever the size of the parts. -->
+        <vertical_merge_algorithm_min_rows_to_activate>1</vertical_merge_algorithm_min_rows_to_activate>
+        <vertical_merge_algorithm_min_columns_to_activate>1</vertical_merge_algorithm_min_columns_to_activate>
+        <max_merge_delayed_streams_for_parallel_write>2</max_merge_delayed_streams_for_parallel_write>
+        <!-- A merge needs free disk for the part it writes. Parts stop
+             growing at 5 GB instead of 150 GB. -->
+        <max_bytes_to_merge_at_max_space_in_pool>5368709120</max_bytes_to_merge_at_max_space_in_pool>
+    </merge_tree>
+</clickhouse>

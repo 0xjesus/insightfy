@@ -1,6 +1,8 @@
-# Copy to insightfy.toml. Every value here can also come from the environment
-# (INSIGHTFY_LISTEN, INSIGHTFY_SECRET, INSIGHTFY_CLICKHOUSE_URL, …_USER, …_PASSWORD,
-# …_DATABASE, INSIGHTFY_API_KEYS).
+# Copy to insightfy.toml. These can also come from the environment, and with
+# them the file itself is optional: INSIGHTFY_LISTEN, INSIGHTFY_SECRET,
+# INSIGHTFY_CLICKHOUSE_URL, …_USER, …_PASSWORD, …_DATABASE, INSIGHTFY_API_KEYS,
+# INSIGHTFY_ADMIN_KEYS, INSIGHTFY_SPOOL_DIR, INSIGHTFY_GEO_DB.
+# For a small server see deploy/small/insightfy.toml.
 
 # Address and port to listen on. Default: the loopback address, port 7225.
 # listen = "<address>:7225"
@@ -24,14 +26,16 @@ max_concurrent_queries = 8   # read queries in flight at once; the rest wait
 
 [ingest]
 batch_max_rows = 50000       # flush at this many rows…
+batch_max_bytes = 33554432   # …or this many bytes…
 flush_interval_ms = 500      # …or after this long, whichever is first
 max_concurrent_flushes = 4   # batches in flight to ClickHouse at once
 queue_capacity = 500000      # rows waiting for the writer; beyond it, 503
-spool_dir = "./spool"        # batches ClickHouse refused, replayed later
+queue_max_bytes = 536870912  # …or beyond this many bytes of them
+spool_dir = "./spool"        # batches ClickHouse did not take, replayed later
 visit_timeout_secs = 1800
 trust_proxy_headers = true   # false when exposed without a reverse proxy
 rate_limit_per_minute = 3000 # events one address may send per minute; 0 = no limit
-# geo_db = "./geo/city.mmdb" # GeoIP database (.mmdb) for country, region, city
+# geo_db = "./geo/city.mmdb" # GeoIP database (.mmdb or .igeo) for country, region, city
 drop_bots = false            # false = store bots labelled; true = discard
 respect_dnt = false
 

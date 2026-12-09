@@ -57,8 +57,16 @@ impl Ch {
         Self::finish(self.post().body(sql.to_string()).send().await).await
     }
 
+    /// Whether ClickHouse answers, within three seconds: one that accepts
+    /// the connection and then says nothing is not up.
     pub async fn ping(&self) -> bool {
-        self.exec("SELECT 1").await.is_ok()
+        match Self::finish(self.post().timeout(Duration::from_secs(3)).body("SELECT 1").send().await).await {
+            Ok(_) => true,
+            Err(e) => {
+                tracing::debug!("clickhouse did not answer a ping: {e}");
+                false
+            }
+        }
     }
 
     /// Creates the database, tables and rollup if they are missing.
@@ -74,13 +82,15 @@ impl Ch {
     }
 
     /// Inserts one batch. `token` identifies the batch: ClickHouse drops a
-    /// repeat with the same token, so retrying after a timeout cannot
-    /// duplicate rows.
+    /// repeat with the same token, in the table and in what is derived from
+    /// it, so retrying after a timeout cannot duplicate rows.
     pub async fn insert(&self, table: &str, token: &str, body: Bytes) -> Result<(), String> {
         let sql = format!("INSERT INTO {}.{} FORMAT JSONEachRow", self.db, table);
         let req = self.post().query(&[
             ("query", sql.as_str()),
             ("insert_deduplication_token", token),
+            // The rollup that the events feed drops a repeated batch too.
+            ("deduplicate_blocks_in_dependent_materialized_views", "1"),
             ("input_format_skip_unknown_fields", "1"),
             ("input_format_null_as_default", "1"),
         ]);

@@ -1,0 +1,27 @@
+<!-- Goes with tiny.xml: what one query may use. Past the external
+     thresholds a GROUP BY or ORDER BY continues on disk, so a large report
+     is slower instead of failing for lack of memory. -->
+<clickhouse>
+    <profiles>
+        <default>
+            <max_threads>2</max_threads>
+            <max_memory_usage>300000000</max_memory_usage>
+            <max_bytes_before_external_group_by>120000000</max_bytes_before_external_group_by>
+            <max_bytes_before_external_sort>120000000</max_bytes_before_external_sort>
+            <max_bytes_ratio_before_external_group_by>0</max_bytes_ratio_before_external_group_by>
+            <max_bytes_ratio_before_external_sort>0</max_bytes_ratio_before_external_sort>
+            <!-- An insert is read 4,096 rows at a time, on one thread, and
+                 written in blocks of 16,384 rows or 4 MB, whichever comes
+                 first. Its memory then depends on these numbers and not on
+                 the batch: a block under 10 MB is written as a compact
+                 part, which needs one buffer, where a larger one needs a
+                 buffer per column and, with 70 columns, more memory than a
+                 query may use here. -->
+            <input_format_parallel_parsing>0</input_format_parallel_parsing>
+            <max_insert_threads>1</max_insert_threads>
+            <max_insert_block_size>4096</max_insert_block_size>
+            <min_insert_block_size_rows>16384</min_insert_block_size_rows>
+            <min_insert_block_size_bytes>4194304</min_insert_block_size_bytes>
+        </default>
+    </profiles>
+</clickhouse>

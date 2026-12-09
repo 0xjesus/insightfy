@@ -11,6 +11,7 @@ pub struct Config {
     pub listen: String,
     /// Keys the visitor hash and the visit token. Changing it makes every
     /// returning visitor look new.
+    #[serde(default)]
     pub secret: String,
     #[serde(default)]
     pub clickhouse: Clickhouse,
@@ -68,6 +69,11 @@ pub struct Ingest {
     /// full the endpoint answers 503 instead of growing without bound.
     #[serde(default = "d_queue")]
     pub queue_capacity: usize,
+    /// Bytes those rows may add up to. The queue is full at whichever bound
+    /// is reached first, so its memory has a ceiling whatever the size of
+    /// the events.
+    #[serde(default = "d_queue_bytes")]
+    pub queue_max_bytes: usize,
     /// Batches ClickHouse would not take are written here and replayed.
     #[serde(default = "d_spool")]
     pub spool_dir: PathBuf,
@@ -81,9 +87,9 @@ pub struct Ingest {
     /// Requests with an API key are not limited. 0 disables the limit.
     #[serde(default = "d_rate")]
     pub rate_limit_per_minute: u32,
-    /// A GeoIP database in `.mmdb` format. When set, the country, region
-    /// and city of each event come from it (unless a proxy header already
-    /// says the country).
+    /// A GeoIP database: an `.mmdb` file, or the `.igeo` file Insightfy
+    /// makes from one. When set, the country, region and city of each event
+    /// come from it (unless a proxy header already says the country).
     #[serde(default)]
     pub geo_db: Option<PathBuf>,
     /// Discard bot traffic instead of storing it labelled.
@@ -102,6 +108,7 @@ impl Default for Ingest {
             flush_interval_ms: d_flush_ms(),
             max_concurrent_flushes: d_flushes(),
             queue_capacity: d_queue(),
+            queue_max_bytes: d_queue_bytes(),
             spool_dir: d_spool(),
             visit_timeout_secs: d_visit_timeout(),
             trust_proxy_headers: true,
@@ -133,6 +140,7 @@ fn d_flush_ms() -> u64 { 500 }
 fn d_flushes() -> usize { 4 }
 fn d_ch_queries() -> usize { 8 }
 fn d_queue() -> usize { 500_000 }
+fn d_queue_bytes() -> usize { 512 * 1024 * 1024 }
 fn d_spool() -> PathBuf { PathBuf::from("./spool") }
 fn d_visit_timeout() -> i64 { 1800 }
 fn d_true() -> bool { true }
@@ -140,8 +148,16 @@ fn d_rate() -> u32 { 3000 }
 
 impl Config {
     pub fn load() -> Result<Self, String> {
-        let path = std::env::var("INSIGHTFY_CONFIG").unwrap_or_else(|_| "insightfy.toml".into());
-        let text = std::fs::read_to_string(&path).map_err(|e| format!("cannot read {path}: {e}"))?;
+        // A path given in INSIGHTFY_CONFIG must exist. Without it the file
+        // is `insightfy.toml` here, and it may be missing: everything a
+        // container needs can come from the environment.
+        let named = std::env::var("INSIGHTFY_CONFIG").ok().filter(|v| !v.is_empty());
+        let path = named.clone().unwrap_or_else(|| "insightfy.toml".into());
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(e) if named.is_none() && e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(e) => return Err(format!("cannot read {path}: {e}")),
+        };
         let mut cfg: Config = toml::from_str(&text).map_err(|e| format!("{path}: {e}"))?;
 
         let env = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
@@ -156,12 +172,13 @@ impl Config {
         }
 
         if let Some(v) = env("INSIGHTFY_GEO_DB") { cfg.ingest.geo_db = Some(PathBuf::from(v)); }
+        if let Some(v) = env("INSIGHTFY_SPOOL_DIR") { cfg.ingest.spool_dir = PathBuf::from(v); }
         if let Some(v) = env("INSIGHTFY_ADMIN_KEYS") {
             cfg.admin_keys = v.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
         }
 
         if cfg.secret.len() < 16 {
-            return Err("`secret` must be at least 16 characters (openssl rand -hex 32)".into());
+            return Err("`secret` must be at least 16 characters (openssl rand -hex 32), in the config file or in INSIGHTFY_SECRET".into());
         }
         if !cfg.clickhouse.database.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
             return Err("clickhouse.database may only contain letters, digits and _".into());

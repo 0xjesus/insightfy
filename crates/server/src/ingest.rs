@@ -468,14 +468,14 @@ pub(crate) fn visitor_of(app: &App, website: &Uuid, ip: &str, user_agent: &str, 
 /// was reserved beforehand for a whole batch.
 pub enum Slot<'a> {
     Queue(&'a Writer),
-    Reserved(tokio::sync::mpsc::PermitIterator<'a, Line>),
+    Reserved(crate::writer::Reserved<'a>),
 }
 
 impl Slot<'_> {
     fn push(&mut self, line: Line) -> Result<(), ()> {
         match self {
             Slot::Queue(writer) => writer.push(line),
-            Slot::Reserved(permits) => permits.next().map(|permit| permit.send(line)).ok_or(()),
+            Slot::Reserved(room) => room.push(line),
         }
     }
 }
@@ -547,8 +547,8 @@ pub fn process(app: &App, ctx: &Ctx, inp: Input, slot: &mut Slot) -> Result<Outc
 
     // Where from: what a proxy header says, or else the local database.
     let located = if ctx.country.is_empty() { app.geo.as_ref().and_then(|g| g.locate(ip)) } else { None };
-    let (country, region, city) = match located.as_deref() {
-        Some(p) => (p.country.as_str(), p.region.as_str(), p.city.as_str()),
+    let (country, region, city) = match located {
+        Some(p) => (p.country, p.region, p.city),
         None => (ctx.country.as_str(), ctx.region.as_str(), ctx.city.as_str()),
     };
 

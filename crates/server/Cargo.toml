@@ -11,8 +11,12 @@ axum = { version = "0.8.9", features = ["http2"] }
 bytes = "1.12.2"
 dashmap = "6.2.1"
 flate2 = "1.1.11"
-maxminddb = "0.33.0"
-mimalloc = "0.1.52"
+maxminddb = { version = "0.33.0", features = ["mmap"] }
+memmap2 = "0.9.12"
+libmimalloc-sys = { version = "0.1.49", features = ["extended"] }
+# no_thp: with huge pages the allocator's first arena costs 12 MB of memory
+# that nothing uses; without them the process idles under 2 MB.
+mimalloc = { version = "0.1.52", features = ["no_thp"] }
 percent-encoding = "2.3.2"
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "json", "query"] }
 serde = { version = "1.0.229", features = ["derive"] }

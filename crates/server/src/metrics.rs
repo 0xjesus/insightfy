@@ -18,6 +18,8 @@ pub struct Metrics {
     pub flush_micros: AtomicU64,
     pub batches_spooled: AtomicU64,
     pub batches_replayed: AtomicU64,
+    /// Spooled batches ClickHouse will not take: a gauge, set by each replay round.
+    pub batches_refused: AtomicU64,
 }
 
 impl Metrics {
@@ -29,8 +31,8 @@ impl Metrics {
         c.fetch_add(n, Relaxed);
     }
 
-    pub fn render(&self, queue_depth: usize, live_visits: usize) -> String {
-        let rows: [(&str, &str, u64); 15] = [
+    pub fn render(&self, queue_depth: usize, queue_bytes: usize, live_visits: usize) -> String {
+        let rows: [(&str, &str, u64); 17] = [
             ("insightfy_requests_total", "counter", self.requests.load(Relaxed)),
             ("insightfy_events_accepted_total", "counter", self.events_accepted.load(Relaxed)),
             ("insightfy_events_rejected_total", "counter", self.events_rejected.load(Relaxed)),
@@ -44,7 +46,9 @@ impl Metrics {
             ("insightfy_flush_microseconds_total", "counter", self.flush_micros.load(Relaxed)),
             ("insightfy_batches_spooled_total", "counter", self.batches_spooled.load(Relaxed)),
             ("insightfy_batches_replayed_total", "counter", self.batches_replayed.load(Relaxed)),
+            ("insightfy_batches_refused", "gauge", self.batches_refused.load(Relaxed)),
             ("insightfy_queue_depth", "gauge", queue_depth as u64),
+            ("insightfy_queue_bytes", "gauge", queue_bytes as u64),
             ("insightfy_live_visits", "gauge", live_visits as u64),
         ];
         let mut out = String::with_capacity(1024);
