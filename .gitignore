@@ -4,3 +4,4 @@
 /.env
 /geo
 /target-prof
+/deploy/small/.env

@@ -10,15 +10,15 @@ Insightfy is a self-hosted web and product analytics backend: one Rust binary th
 | Visitors | No cookies and no local storage. A visitor is a keyed SHA-256 of site, address, user agent and month. The address is not stored. A visit ends after 30 minutes without events. A client that keeps its own id (an app installation) sends it as `anonymous_id`, and that id identifies the visitor instead. Live visits are saved to disk every 30 seconds and restored on start, and every response carries a signed visit token that any instance accepts to continue the visit. |
 | Captured by the tracker | Pageviews (including single-page navigation), every click with its element, active time and scroll depth per page, rage clicks, dead clicks, JavaScript errors, web vitals, custom events, identify. |
 | Session recording | An optional recorder (`/r.js`) sends what happened on the page as rrweb events, gzipped; they are stored per visit and handed back in order for a player. What a person types is never recorded. |
-| Place | Country, region and city from a local GeoIP database file (`ingest.geo_db`), or from the proxy's headers when they say the country. The address is looked up in memory and not stored. |
+| Place | Country, region and city from a local GeoIP database file (`ingest.geo_db`), or from the proxy's headers when they say the country. The address is looked up in a local file and not stored. |
 | Bots and AI agents | Classified by user agent as `human`, `bot`, `ai_agent` or `automation`, stored with the rule that matched. They are kept and labelled by default; `drop_bots` discards them. |
 | Rejected events | Written to `failed_events` with the stage and the reason. One malformed event in a batch does not reject the others. |
-| ClickHouse outages | A batch that fails three retries is written to the spool directory and replayed every 15 seconds. Each batch carries a deduplication token, so a replay does not store rows twice. |
+| ClickHouse outages | A batch that fails three retries is written to the spool directory and replayed every 15 seconds. Each batch carries a deduplication token that the events, the hourly rollup and the recordings all honour, so a retry or a replay stores nothing twice, also when ClickHouse did store the batch and only its reply was lost. A spooled batch that ClickHouse refuses for what is in it stays on disk, is retried less and less often, is counted in `/health`, and does not hold back the others. Insightfy also starts while ClickHouse is down: it collects, spools, and creates its schema when ClickHouse answers. |
 | Rate limit | Each address may send `ingest.rate_limit_per_minute` events a minute (3,000 by default); beyond it the answer is `429`. Requests with an API key are not limited. |
 | Backpressure | The queue between the handlers and the writer is bounded (`queue_capacity`). When it is full the endpoints answer `503` with `Retry-After`. A batch is admitted whole or not at all, so a `503` can be retried without storing events twice. |
 | Queries | `POST /v1/query` (metrics by dimensions, filters, time granularity) and twelve reports: overview, funnel, retention, journeys, entry and exit pages, errors, raw rows, frustration, intent, heatmap, the list of recordings and one recording. Values from the caller travel to ClickHouse as bound parameters. A query the hourly rollup can answer is read from it instead of scanning the events. |
 | Administration | Websites and API keys can be added and removed through the admin API while the server runs; every instance picks the change up within 10 seconds. |
-| Operations | `GET /health`, `GET /metrics` (Prometheus text format), graceful shutdown that flushes the queue. |
+| Operations | `GET /health`, `GET /metrics` (Prometheus text format), graceful shutdown that flushes the queue, `insightfy healthcheck` for a container. |
 
 ## Quick start
 
@@ -32,7 +32,7 @@ cargo build --release
 ./target/release/insightfy                   # reads ./insightfy.toml, listens on port 7225
 ```
 
-Insightfy creates its database and tables on startup. Put the same ClickHouse password in `insightfy.toml`. The compose file mounts [clickhouse/lean.xml](clickhouse/lean.xml), which switches off most of ClickHouse's self-diagnostic tables; on a small server they cost more CPU than the events. For a server with little memory, [clickhouse/small.xml](clickhouse/small.xml) and [clickhouse/small-users.xml](clickhouse/small-users.xml) keep ClickHouse under about 1 GB; mount the first in `config.d` and the second in `users.d`. With them ClickHouse idles at about 110 MB.
+Insightfy creates its database and tables on startup. Put the same ClickHouse password in `insightfy.toml`. The compose file mounts [clickhouse/lean.xml](clickhouse/lean.xml), which switches off most of ClickHouse's self-diagnostic tables; on a small server they cost more CPU than the events. For a server with little memory, [clickhouse/small.xml](clickhouse/small.xml) and [clickhouse/small-users.xml](clickhouse/small-users.xml) keep ClickHouse under about 1 GB; mount the first in `config.d` and the second in `users.d`. With them ClickHouse idles at about 110 MB. For a 2 GB server shared with other services, see [Running on a small server](#running-on-a-small-server).
 
 Add the tracker to the site:
 
@@ -196,7 +196,7 @@ Websites and keys defined in the config file cannot be changed through the API.
 
 ## Configuration
 
-`insightfy.toml`, or the path in `INSIGHTFY_CONFIG`. [insightfy.example.toml](insightfy.example.toml) lists every key with its default.
+`insightfy.toml` in the working directory, or the path in `INSIGHTFY_CONFIG`. [insightfy.example.toml](insightfy.example.toml) lists every key with its default. The file may be missing when the secret, the keys and the ClickHouse address come from the environment, as in a container; a path given in `INSIGHTFY_CONFIG` must exist.
 
 | Key | Default | Usage |
 |---|---|---|
@@ -213,14 +213,79 @@ Websites and keys defined in the config file cannot be changed through the API.
 | `ingest.flush_interval_ms` | `500` | Flush whatever is buffered this often. |
 | `ingest.max_concurrent_flushes` | `4` | Batches in flight to ClickHouse at once. |
 | `ingest.queue_capacity` | `500000` | Rows waiting for the writer. Beyond it the endpoints answer `503`. |
-| `ingest.spool_dir` | `./spool` | Where failed batches wait to be replayed, and where live visits are saved (`visits.snapshot`). |
+| `ingest.queue_max_bytes` | `536870912` | Bytes those rows may add up to. The queue is full at whichever bound comes first, so its memory has a ceiling whatever the size of the events. |
+| `ingest.spool_dir` | `./spool` | Where failed batches wait to be replayed, and where two small files are kept for the next start: the live visits (`visits.snapshot`) and the websites and key hashes created through the admin API (`registry.snapshot`), so that a start before ClickHouse is up knows them. Env: `INSIGHTFY_SPOOL_DIR`. |
 | `ingest.visit_timeout_secs` | `1800` | Idle time that ends a visit. |
 | `ingest.trust_proxy_headers` | `true` | Read the client address from `CF-Connecting-IP`, `X-Real-IP`, `X-Forwarded-For`. Set to `false` when not behind a reverse proxy. |
 | `ingest.rate_limit_per_minute` | `3000` | Events one address may send per minute. `0` disables the limit. |
-| `ingest.geo_db` | none | Path of a GeoIP database in `.mmdb` format. Env: `INSIGHTFY_GEO_DB`. |
+| `ingest.geo_db` | none | Path of a GeoIP database: an `.mmdb` file, or the `.igeo` file made from one (see [GeoIP database](#geoip-database)). Env: `INSIGHTFY_GEO_DB`. |
 | `ingest.drop_bots` | `false` | Discard non-human traffic instead of storing it labelled. |
 | `ingest.respect_dnt` | `false` | Skip requests that carry `DNT: 1`. |
 | `[[websites]]` `id`, `name`, `domains` | none | One entry per site defined in the file; more can be added through the admin API. `domains` empty accepts any hostname; otherwise the hostname must be one of them or a subdomain. |
+
+## Health and metrics
+
+`GET /health` answers `200` when ClickHouse answers and the schema exists, `503` otherwise. Collection continues in both cases. The body:
+
+| Field | Meaning |
+|---|---|
+| `ok`, `clickhouse` | ClickHouse answered within 3 seconds and the tables exist. |
+| `queue_depth`, `queue_capacity` | Rows waiting for the writer, and the bound. |
+| `queue_bytes`, `queue_max_bytes` | Their size, and the bound. |
+| `spooled_batches` | Batches this process wrote to the spool and has not replayed yet. |
+| `refused_batches` | Spooled batches ClickHouse answered it will not take. They stay in the spool directory; the log names each file and the reason. |
+
+`GET /metrics` has the same figures and the counters (requests, events accepted, rejected, bots, rate limited, queue full, rows and batches written, flush errors, batches spooled and replayed) in the Prometheus text format.
+
+`insightfy healthcheck` exits `0` when the server on this machine answers `/health`, also with `503`: a server that collects while ClickHouse is away is alive, and restarting it would help nobody. `insightfy healthcheck --strict` exits `0` only on `200`. The image uses the first as its `HEALTHCHECK`.
+
+The scripts (`/t.js`, `/r.js`, `/heatmap.js`) are served gzipped to browsers that accept it (the tracker travels in 6 KB instead of 18 KB) and with an `ETag`, so a browser that has the script gets `304` and no body.
+
+## Running on a small server
+
+[deploy/small](deploy/small) runs Insightfy and ClickHouse with Docker Compose on a server shared with other services:
+
+```bash
+cd deploy/small
+cp .env.example .env        # the secret, an admin key, the ClickHouse password
+docker compose up -d        # builds the Insightfy image the first time
+```
+
+The Insightfy image is one static binary on `scratch`: 9 MB. It runs as an unprivileged user on a read-only filesystem and writes only under `/data`. Its port is published on the loopback address; ClickHouse is not published at all. Websites are created through the [admin API](#admin-api).
+
+ClickHouse runs with [clickhouse/lean.xml](clickhouse/lean.xml), [clickhouse/tiny.xml](clickhouse/tiny.xml) and [clickhouse/tiny-users.xml](clickhouse/tiny-users.xml). What the last two do:
+
+- ClickHouse's own memory is capped at 450 MB and a query at 300 MB. A large `GROUP BY` or `ORDER BY` continues on disk instead of failing.
+- The 700 MB binary is neither locked in memory nor read whole at start.
+- An insert is read 4,096 rows at a time and written in blocks of at most 16,384 rows or 4 MB, and a merge writes one column at a time. The memory of both then follows these numbers and not the size of the batch or of the parts.
+- The server log holds warnings and errors, in at most 30 MB. `query_log` and `part_log` are kept 14 days.
+- The MySQL, PostgreSQL and inter-server ports are closed, and the server's own metrics are recomputed every minute instead of every second.
+
+[deploy/small/insightfy.toml](deploy/small/insightfy.toml) sizes Insightfy to match: batches of 10,000 rows or 8 MB, one at a time, and a queue of 32 MB.
+
+Measured on 2026-12-09 on a laptop (Intel Core i7-14700HX), ClickHouse 25.8 limited to 768 MB and 2 cores, one run each unless a range is given:
+
+| | Insightfy | ClickHouse |
+|---|---|---|
+| Memory at idle, not counting file cache | 3.5 MB | 77 MB |
+| CPU at idle, share of one core | 0.2% | 3.1% |
+| Memory at the peak of a flood (600,000 events as fast as 64 connections send them) | 133 MB | 198 MB |
+| Memory at 2,000 events per second for 30 seconds | 11.5 MB | 142 MB |
+
+In the flood the queue filled and two thirds of the requests were answered `503` with `Retry-After`; every event that was answered `200` was stored, 2.6 seconds after the last one. At 2,000 events per second nothing was refused and the 99th percentile of the response time was 6.5 ms.
+
+Change the profile's insert settings only while the spool directory is empty. A spooled batch that ClickHouse had stored in part is completed, not repeated, because it is cut into the same blocks as the first time; other settings cut it differently.
+
+## Tests
+
+```bash
+cargo test --release            # unit tests
+scripts/e2e.sh                  # end to end: starts a throwaway ClickHouse in Docker
+```
+
+The end-to-end suite ([crates/server/tests/e2e](crates/server/tests/e2e)) starts the built binary against a real ClickHouse, a database per test, and speaks HTTP to it. It covers every collection endpoint and what each stores, every refusal and its reason, bots, Do Not Track, anonymous counting, visits, the rate limit, recordings, every metric, dimension, operator and report of the read API, the admin API, and what happens when ClickHouse is away, loses a reply, or the process is stopped or killed.
+
+The reports are checked against [golden answers](crates/server/tests/e2e/golden/week.json) over a fixed week of traffic. They were written by the release before this suite existed and must not change by a digit: `INSIGHTFY_E2E_BLESS=1 scripts/e2e.sh the_fixed_week` rewrites them, which is only right when a report is meant to change. `PROFILE=small` or `PROFILE=lean` runs the suite on another ClickHouse profile; the answers are the same on all three.
 
 ## Data model
 
@@ -229,7 +294,7 @@ Websites and keys defined in the config file cannot be changed through the API.
 - `events`: one row per event, with typed columns for what the reports group by and two maps (`props_s`, `props_n`) for custom properties.
 - `failed_events`: rejected input, kept 90 days.
 - `identity_links`: which visitor ids belong to which identified person.
-- `events_hourly`: an hourly rollup fed by a materialized view.
+- `events_hourly`: an hourly rollup fed by a materialized view. It has its own deduplication window, so a batch that is sent again is counted once here too.
 - `websites` and `api_keys`: what the admin API created.
 - `replay_chunks`: session recordings, one row per chunk the recorder sent.
 
@@ -240,7 +305,26 @@ Insightfy does not ship a database. Download one in `.mmdb` format and point `in
 - [DB-IP City Lite](https://db-ip.com/db/download/ip-to-city-lite), free under CC BY 4.0 (attribution required), no account. It has no region codes, so `region` holds the region's name.
 - [GeoLite2 City](https://dev.maxmind.com/geoip/geolite2-free-geolocation-data), free with a MaxMind account under its own licence. `region` holds the ISO code.
 
-The file is read once at start; replace it and restart to update. The DB-IP city file is about 120 MB and stays in memory.
+Insightfy does not read the `.mmdb` at run time. On the first start it converts it into its own file, `<file>.igeo` next to it (or in the temporary directory if that folder is read-only), which keeps only country, region and city. Later starts open that file directly, and convert again when the `.mmdb` changes; replace it and restart to update. `ingest.geo_db` can also point at an `.igeo` file.
+
+The `.igeo` file is mapped, not loaded: Insightfy itself holds none of it in memory, the operating system keeps the pages that lookups touch and can drop them when memory is short, and a lookup decodes nothing. Answers are identical to reading the `.mmdb`, IPv4 addresses written in IPv6 form included; a test compares the two on every network of a real file (`INSIGHTFY_GEO_TEST_DB=geo/city.mmdb cargo test --release -p insightfy geo -- --ignored`, 80.8 million addresses on DB-IP City Lite of December 2026).
+
+The conversion takes about 13 seconds and 250 MB of memory. On a small server, convert ahead of time on another machine and copy the result:
+
+```bash
+./target/release/insightfy geo-build geo/city.mmdb geo/city.mmdb.igeo
+```
+
+Measured on DB-IP City Lite (125 MB), same machine, same addresses:
+
+| | `.mmdb` read into memory (before) | `.igeo` mapped |
+|---|---|---|
+| File | 125 MB | 77 MB |
+| Opening | 94 ms | under 0.1 ms |
+| Memory of the process after opening | 123 MB | 0 |
+| Memory after 1,000,000 lookups of 200,000 addresses | 155 MB (with the cache of answers) | 0, plus 34 MB of file pages the system can reclaim |
+| One lookup, 2,000 new addresses | 3.6 µs | 1.6 µs |
+| One lookup, 1,000,000 of 200,000 addresses | 577 ns | 222 ns |
 
 ## Limits of this version
 
@@ -266,6 +350,15 @@ In the last row the collector accepted events faster than ClickHouse wrote them:
 On disk, 30,000 of these events took 34.7 bytes each after `OPTIMIZE … FINAL`. The traffic is synthetic and repetitive, so real events will take more.
 
 The 1-core row was measured again on 2026-12-01 with everything added since (GeoIP lookup, rate limit, visit tokens), two runs of 20 seconds: 62,996 and 68,435 events stored per second.
+
+On 2026-12-09 the version with the small-server changes was compared with the one before it, three alternating runs of 600,000 events in batches of 8 over 64 connections, Insightfy on 2 cores, ClickHouse 25.8 with the `tiny` profile on 2 others. The machine was doing other work, so the runs vary:
+
+| | Before | After |
+|---|---|---|
+| Events accepted per second | 124,000 to 195,000 | 147,000 to 224,000 |
+| CPU seconds of Insightfy for the 600,000 events | 6.2 to 7.4 | 5.5 to 6.0 |
+| Memory at idle, not counting file cache | 10.6 to 12.5 MB | 1.5 MB |
+| Memory 30 seconds after the burst | 22 to 52 MB | 18 to 29 MB |
 
 To measure your own setup:
 

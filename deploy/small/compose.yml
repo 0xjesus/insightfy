@@ -1,0 +1,77 @@
+# Insightfy and its ClickHouse on one small server, next to other services.
+# Idle, the two take about 100 MB of memory that is not file cache
+# (Insightfy 3 MB, ClickHouse the rest) and 2% of one core.
+#
+#   cp .env.example .env    and fill it in
+#   docker compose up -d    builds the Insightfy image the first time
+#
+# Only Insightfy's port is published, on the loopback address: put the
+# reverse proxy of the machine in front of it. ClickHouse is reachable from
+# Insightfy alone.
+name: insightfy
+
+services:
+  insightfy:
+    image: ${INSIGHTFY_IMAGE:-insightfy:local}
+    build:
+      context: ../..
+    restart: unless-stopped
+    # Not `service_healthy`: Insightfy starts without ClickHouse, keeps what
+    # it collects on disk, and stores it when ClickHouse is there.
+    depends_on: [clickhouse]
+    ports:
+      - "127.0.0.1:${INSIGHTFY_PORT:-7225}:7225"
+    environment:
+      INSIGHTFY_CONFIG: /etc/insightfy/insightfy.toml
+      INSIGHTFY_SECRET: ${INSIGHTFY_SECRET:?set INSIGHTFY_SECRET in .env}
+      INSIGHTFY_ADMIN_KEYS: ${INSIGHTFY_ADMIN_KEYS:?set INSIGHTFY_ADMIN_KEYS in .env}
+      INSIGHTFY_API_KEYS: ${INSIGHTFY_API_KEYS:-}
+      INSIGHTFY_CLICKHOUSE_URL: http://clickhouse:8123
+      INSIGHTFY_CLICKHOUSE_USER: insightfy
+      INSIGHTFY_CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD:?set CLICKHOUSE_PASSWORD in .env}
+    volumes:
+      - insightfy-data:/data
+      - ./insightfy.toml:/etc/insightfy/insightfy.toml:ro
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    # With the queue of insightfy.toml it peaks near 135 MB under a flood.
+    mem_limit: 256m
+    pids_limit: 128
+    stop_grace_period: 45s
+    logging: &logging
+      driver: json-file
+      options: { max-size: "10m", max-file: "3" }
+
+  clickhouse:
+    image: clickhouse/clickhouse-server:${CLICKHOUSE_TAG:-25.8}
+    restart: unless-stopped
+    environment:
+      CLICKHOUSE_USER: insightfy
+      CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD:?set CLICKHOUSE_PASSWORD in .env}
+      CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: "1"
+    volumes:
+      - clickhouse-data:/var/lib/clickhouse
+      - ../../clickhouse/lean.xml:/etc/clickhouse-server/config.d/lean.xml:ro
+      - ../../clickhouse/tiny.xml:/etc/clickhouse-server/config.d/tiny.xml:ro
+      - ../../clickhouse/tiny-users.xml:/etc/clickhouse-server/users.d/tiny-users.xml:ro
+    ulimits:
+      nofile: { soft: 262144, hard: 262144 }
+    # tiny.xml keeps ClickHouse's own memory under 450 MB; this is the
+    # ceiling for that plus the file cache the kernel charges to it.
+    mem_limit: 768m
+    cap_drop: [ALL]
+    cap_add: [CHOWN, DAC_OVERRIDE, FOWNER, SETGID, SETUID, SYS_NICE, IPC_LOCK]
+    security_opt: ["no-new-privileges:true"]
+    stop_grace_period: 60s
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8123/ping"]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    logging: *logging
+
+volumes:
+  insightfy-data:
+  clickhouse-data:

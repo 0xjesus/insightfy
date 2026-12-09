@@ -1,0 +1,21 @@
+# Insightfy on a small server. The secret, the keys and the ClickHouse
+# address come from the environment (see compose.yml); this file holds what
+# is sized for the machine. Websites are added through the admin API.
+
+listen = "0.0.0.0:7225"
+
+[clickhouse]
+max_concurrent_queries = 4
+
+[ingest]
+# Small batches, one at a time: ClickHouse's memory for an insert follows
+# the batch, and under clickhouse/tiny.xml it has about 240 MB for data.
+batch_max_rows = 10000
+batch_max_bytes = 8388608
+max_concurrent_flushes = 1
+# What waits in memory when events arrive faster than they are stored.
+# Past it the endpoints answer 503 with Retry-After, and trackers retry.
+queue_capacity = 100000
+queue_max_bytes = 33554432
+spool_dir = "/data/spool"
+# geo_db = "/data/geo/city.igeo"

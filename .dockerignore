@@ -1,0 +1,7 @@
+target
+target-prof
+.git
+spool
+geo
+insightfy.toml
+**/.env
