@@ -300,15 +300,22 @@ pub fn build_query(app: &App, req: &QueryReq) -> Result<(String, Vec<(String, St
         names.push(m.clone());
     }
 
-    let order = match &req.order_by {
+    let (first, direction) = match &req.order_by {
         Some(o) if names.contains(o) || req.dimensions.contains(o) => {
             let col = req.dimensions.iter().position(|d| d == o).map(|i| format!("d{i}")).unwrap_or_else(|| o.clone());
-            format!("{col} {}", if req.ascending { "ASC" } else { "DESC" })
+            (col, if req.ascending { "ASC" } else { "DESC" })
         }
         Some(o) => return Err(bad(format!("cannot order by `{o}`"))),
-        None if req.granularity.is_some() => "t ASC".into(),
-        None => format!("{} DESC", req.metrics[0]),
+        None if req.granularity.is_some() => ("t".to_string(), "ASC"),
+        None => (req.metrics[0].clone(), "DESC"),
     };
+    // Rows that tie on the requested column follow in time and dimension
+    // order. The grouping columns identify a row, so the order is total: the
+    // same request returns the same rows in the same order, also under LIMIT.
+    let mut order = format!("{first} {direction}");
+    for key in group.iter().filter(|key| **key != first) {
+        order.push_str(&format!(", {key} ASC"));
+    }
     let limit = req.limit.unwrap_or(1000).clamp(1, 10_000);
     let group_by = if group.is_empty() { String::new() } else { format!(" GROUP BY {}", group.join(", ")) };
     let sql = format!(

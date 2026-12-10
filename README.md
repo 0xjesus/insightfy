@@ -160,6 +160,8 @@ Two more dimensions come from the clock in the request's `timezone`: `weekday` (
 
 Granularity: `hour`, `day`, `week` (starting Monday), `month`. `limit` defaults to 1000 and is capped at 10000.
 
+Order: `order_by` takes a metric, a dimension or `t`, and `"ascending": true` turns it around. Without it the rows come in time order when there is a granularity, and by the first metric, largest first, when there is none. Rows that tie follow in time and dimension order, so the same request returns the same rows in the same order, also when `limit` cuts them.
+
 ### Reports
 
 | Endpoint | Body beyond the scope | Returns |
@@ -285,7 +287,7 @@ scripts/e2e.sh                  # end to end: starts a throwaway ClickHouse in D
 
 The end-to-end suite ([crates/server/tests/e2e](crates/server/tests/e2e)) starts the built binary against a real ClickHouse, a database per test, and speaks HTTP to it. It covers every collection endpoint and what each stores, every refusal and its reason, bots, Do Not Track, anonymous counting, visits, the rate limit, recordings, every metric, dimension, operator and report of the read API, the admin API, and what happens when ClickHouse is away, loses a reply, or the process is stopped or killed.
 
-The reports are checked against [golden answers](crates/server/tests/e2e/golden/week.json) over a fixed week of traffic. They were written by the release before this suite existed and must not change by a digit: `INSIGHTFY_E2E_BLESS=1 scripts/e2e.sh the_fixed_week` rewrites them, which is only right when a report is meant to change. `PROFILE=small` or `PROFILE=lean` runs the suite on another ClickHouse profile; the answers are the same on all three.
+The reports are checked against [golden answers](crates/server/tests/e2e/golden/week.json) over a fixed week of traffic. They were written by the release before this suite existed and must not change by a digit: `INSIGHTFY_E2E_BLESS=1 scripts/e2e.sh the_fixed_week` rewrites them, which is only right when a report is meant to change. `PROFILE=small` or `PROFILE=lean` runs the suite on another ClickHouse profile; the answers are the same on all three. `CLICKHOUSE_IMAGE=clickhouse/clickhouse-server:26.11` runs it on another ClickHouse; it passes on 25.8 and on 26.11.
 
 ## Data model
 

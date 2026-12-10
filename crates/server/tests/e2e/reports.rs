@@ -101,7 +101,15 @@ async fn the_fixed_week_reads_the_same_as_ever() {
     ordered(&stack, g, "partial_range_raw", json!({"metrics": ["events", "visitors"], "from": "2026-11-03 06:30:00", "to": "2026-11-05 18:45:10"})).await;
     ordered(&stack, g, "weekday_mexico", json!({"metrics": ["events"], "dimensions": ["weekday"], "timezone": "America/Mexico_City", "order_by": "weekday", "ascending": true})).await;
     ordered(&stack, g, "hour_of_day_mexico", json!({"metrics": ["events"], "dimensions": ["hour"], "timezone": "America/Mexico_City", "order_by": "hour", "ascending": true})).await;
-    ordered(&stack, g, "day_and_kind", json!({"metrics": ["events"], "dimensions": ["kind"], "granularity": "day", "order_by": "kind", "ascending": true, "limit": 10000})).await;
+    let day_and_kind = json!({"metrics": ["events"], "dimensions": ["kind"], "granularity": "day", "order_by": "kind", "ascending": true, "limit": 10000});
+    let by_kind = ordered(&stack, g, "day_and_kind", day_and_kind.clone()).await;
+    // Days of one kind tie on the order column: they follow in time order,
+    // and a shorter limit cuts the same list instead of picking other rows.
+    let rows = by_kind["rows"].as_array().expect("rows");
+    let keys: Vec<(&str, &str)> = rows.iter().map(|r| (r["d0"].as_str().expect("a kind"), r["t"].as_str().expect("a day"))).collect();
+    assert!(keys.windows(2).all(|w| w[0] < w[1]), "rows are not ordered by kind and then by day: {keys:?}");
+    let first = stack.read("/v1/query", &with(scope(), with(day_and_kind, json!({"limit": 9})))).await;
+    assert_eq!(first["rows"].as_array().expect("rows")[..], rows[..9], "a limit of 9 is not the first 9 rows");
 
     // ── Every dimension on its own.
     for dimension in [
