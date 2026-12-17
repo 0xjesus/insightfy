@@ -6,9 +6,11 @@ El bucket `insightfy-grabaciones` las borra solo a los 732 días (regla de vida 
 
   archivar            sube a R2 lo que aún no está, por visita cerrada; verifica byte a byte y lo anota
   recortar            borra de ClickHouse lo archivado y comprobado con más de DIAS_CALIENTE días
+  cortos              sitios en CORTOS (aviso con plazo menor): borra de ClickHouse y R2 lo de más de N días
   recuperar W V       vuelve a meter en ClickHouse la visita V del sitio W desde R2 (para verla en el panel)
   comprobar W V       baja de R2 la visita y compara con lo anotado (no toca nada)
   borrar-visitantes W VIS...   borra de R2 todo lo de esos visitantes (cuentas borradas, derechos ARCO)
+  diario              archivar + recortar + cortos (lo corre el timer)
   estado              resumen
 
 Objeto: grabaciones/<website>/<AAAA>/<MM>/<visit>/<hasta_ms>.jsonl.zst, una parte por corrida. Cada parte
@@ -22,16 +24,18 @@ CH = "http://127.0.0.1:3610/"
 RCLONE = ["rclone", "--config", "/etc/insightfy-r2/rclone.conf"]
 BUCKET = "r2:insightfy-grabaciones"
 ESTADO = "/var/lib/insightfy-r2/estado.db"
-CONF = "/etc/insightfy-r2/grabaciones.conf"   # DIAS_CALIENTE=90, EXCLUIR=<website_id,...>, CERRADA_HORAS=6
+CONF = "/etc/insightfy-r2/grabaciones.conf"   # DIAS_CALIENTE=90, EXCLUIR=<website_id,...>, CERRADA_HORAS=6, CORTOS=<website_id>:<días>,...
 
 def conf():
-    c = {"DIAS_CALIENTE": "90", "EXCLUIR": "", "CERRADA_HORAS": "6"}
+    c = {"DIAS_CALIENTE": "90", "EXCLUIR": "", "CERRADA_HORAS": "6", "CORTOS": ""}
     if os.path.exists(CONF):
         for l in open(CONF):
             l = l.split("#", 1)[0].strip()
             if "=" in l:
                 k, v = l.split("=", 1); c[k.strip()] = v.strip()
     c["EXCLUIR"] = [x for x in c["EXCLUIR"].replace(" ", "").split(",") if x]
+    # Sitios cuyo aviso promete menos tiempo: sus grabaciones se borran a los N días en ClickHouse y en R2.
+    c["CORTOS"] = {w: int(n) for w, n in (x.split(":") for x in c["CORTOS"].replace(" ", "").split(",") if x)}
     return c
 
 def password():
@@ -154,6 +158,22 @@ def recortar():
     d.commit(); respaldo_estado(d)
     print(f"{hoy} recortar: {n} visitas quitadas de ClickHouse (siguen en R2), ventana {dias} días")
 
+def cortos():
+    """Sitios con plazo corto (CORTOS): borra de ClickHouse y de R2 lo que tenga más de N días."""
+    c = conf(); d = db(); hoy = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    for w, dias in c["CORTOS"].items():
+        if not 1 <= dias < int(c["DIAS_CALIENTE"]):
+            raise SystemExit(f"CORTOS {w}:{dias} fuera de rango")
+        ch("ALTER TABLE replay_chunks DELETE WHERE website_id={w:UUID} AND received_at < now() - INTERVAL {n:UInt32} DAY "
+           "SETTINGS mutations_sync=1", data=b"", params={"w": w, "n": dias})
+        n = 0
+        for (clave,) in d.execute("SELECT clave FROM partes WHERE website=? AND hasta < datetime('now', ?)", (w, f"-{dias} days")).fetchall():
+            rc("deletefile", f"{BUCKET}/{clave}"); n += 1
+        d.execute("DELETE FROM partes WHERE website=? AND hasta < datetime('now', ?)", (w, f"-{dias} days"))
+        d.commit()
+        print(f"{hoy} cortos: {w} a {dias} días; {n} objetos borrados de R2")
+    respaldo_estado(d)
+
 def partes_de(w, v):
     return db().execute("SELECT clave, sha256, filas FROM partes WHERE website=? AND visit=? ORDER BY hasta", (w, v)).fetchall()
 
@@ -202,8 +222,9 @@ if __name__ == "__main__":
     if cmd == "archivar":
         sys.exit(0 if archivar() else 1)
     elif cmd == "recortar": recortar()
+    elif cmd == "cortos": cortos()
     elif cmd == "diario":
-        ok = archivar(); recortar(); sys.exit(0 if ok else 1)
+        ok = archivar(); recortar(); cortos(); sys.exit(0 if ok else 1)
     elif cmd == "recuperar": recuperar(a[1], a[2])
     elif cmd == "comprobar": comprobar(a[1], a[2])
     elif cmd == "borrar-visitantes": borrar_visitantes(a[1], a[2:])
