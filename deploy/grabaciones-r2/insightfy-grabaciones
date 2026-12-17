@@ -236,10 +236,14 @@ def por_tandas(xs, n=400):
     for i in range(0, len(xs), n):
         yield xs[i:i + n]
 
-def rehacer_horas(pares):
+def rehacer_horas(d, pares):
     """Vuelve a sumar events_hourly de esas (sitio, hora) desde events: tras cambiar traffic_type el
-    resumen por hora aun contaria a los bots como personas. Solo horas ya cerradas."""
-    pares = sorted(set(pares))
+    resumen por hora aun contaria a los bots como personas. Una hora se rehace cuando ya cerro (con
+    eventos aun llegando se contarian dos veces); mientras, queda anotada en `horas_pendientes`."""
+    d.execute("CREATE TABLE IF NOT EXISTS horas_pendientes(website TEXT, hora TEXT, PRIMARY KEY(website, hora))")
+    d.executemany("INSERT OR IGNORE INTO horas_pendientes VALUES (?, ?)", list(pares)); d.commit()
+    limite = time.strftime("%Y-%m-%d %H:00:00", time.gmtime(time.time() - 2 * 3600))
+    pares = d.execute("SELECT website, hora FROM horas_pendientes WHERE hora <= ? ORDER BY 1, 2", (limite,)).fetchall()
     for tanda in por_tandas(pares, 200):
         lista = ",".join(f"(toUUID('{w}'), toDateTime('{h}', 'UTC'))" for w, h in tanda)
         ch(f"ALTER TABLE events_hourly DELETE WHERE (website_id, hour) IN ({lista}) SETTINGS mutations_sync=1", data=b"")
@@ -247,18 +251,20 @@ def rehacer_horas(pares):
             count() AS events, uniqState(visitor_id) AS visitors, uniqState(visit_id) AS visits, sum(toUInt64(active_ms)) AS active_ms
             FROM events WHERE (website_id, toStartOfHour(ts)) IN ({lista})
             GROUP BY website_id, hour, kind, traffic_type, hostname, path""", data=b"")
+        d.executemany("DELETE FROM horas_pendientes WHERE website=? AND hora=?", tanda); d.commit()
 
-def marcar(condicion, motivo):
-    """Marca `suspicious` los eventos de persona que cumplen la condicion y rehace sus horas."""
+def marcar(d, condicion, motivo):
+    """Marca `suspicious` los eventos de persona que cumplen la condicion; sus horas quedan por rehacer."""
     base = f"traffic_type = 'human' AND ({condicion})"
     n = int(rows(f"SELECT count() c FROM events WHERE {base}")[0]["c"])
     if not n:
         return 0
     horas = [(x["w"], x["h"]) for x in rows(f"""SELECT DISTINCT toString(website_id) w, toString(toStartOfHour(ts)) h
-        FROM events WHERE {base} AND ts < toStartOfHour(now()) - INTERVAL 1 HOUR""")]
+        FROM events WHERE {base}""")]
     ch(f"ALTER TABLE events UPDATE traffic_type = 'suspicious', bot_reason = '{motivo}' WHERE {base} "
        "SETTINGS mutations_sync=1", data=b"")
-    rehacer_horas(horas)
+    d.execute("CREATE TABLE IF NOT EXISTS horas_pendientes(website TEXT, hora TEXT, PRIMARY KEY(website, hora))")
+    d.executemany("INSERT OR IGNORE INTO horas_pendientes VALUES (?, ?)", horas); d.commit()
     return n
 
 def respaldo_borrado(registros):
@@ -271,7 +277,7 @@ def limpiar_bots():
     c = conf(); d = db(); hoy = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     # 1. Pantallas que ningun aparato tiene (navegadores sin cabeza, escaneres).
     pantallas = ",".join(f"'{p}'" for p in PANTALLAS_SIN_CABEZA)
-    n_pantalla = marcar(f"source != 'server' AND screen IN ({pantallas})", "headless_screen")
+    n_pantalla = marcar(d, f"source != 'server' AND screen IN ({pantallas})", "headless_screen")
     # 2. Visitas de computadora sin un solo gesto, ya cerradas, desde que el rastreador manda `g`.
     #    En celular no: quien solo lee lo de arriba y se va no toca la pagina y si es persona.
     n_gesto = 0
@@ -285,7 +291,8 @@ def limpiar_bots():
                AND countIf(traffic_type != 'human') = 0 AND max(gesture) = 0
                AND anyIf(device, device != '') IN ('desktop', 'laptop')""")]
         for tanda in por_tandas(visitas):
-            n_gesto += marcar(f"visit_id IN ({uuids(tanda)})", "no_gesture")
+            n_gesto += marcar(d, f"visit_id IN ({uuids(tanda)})", "no_gesture")
+    rehacer_horas(d, [])   # las horas marcadas antes que ya cerraron
     # 3. Grabaciones de lo que no es persona: por sus eventos, o porque en toda la grabacion nadie
     #    movio el raton ni toco la pantalla.
     malas = {}
