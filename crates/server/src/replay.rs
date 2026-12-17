@@ -40,6 +40,9 @@ struct Chunk {
     anonymous_id: String,
     #[serde(default)]
     visit_token: String,
+    /// 1 when `navigator.webdriver` is set: an automated browser.
+    #[serde(default)]
+    wd: u8,
     events: Vec<Box<RawValue>>,
 }
 
@@ -120,8 +123,16 @@ pub async fn ingest_chunk(
     if chunk.events.is_empty() || chunk.events.len() > MAX_EVENTS {
         return refuse(StatusCode::BAD_REQUEST, "a chunk holds between 1 and 5000 events");
     }
-    // Recordings of bots are noise, and of people who asked not to be tracked, off limits.
-    if !enrich::classify(&ctx.user_agent).is_human() || (app.cfg.ingest.respect_dnt && ctx.dnt) {
+    // Recordings of bots are noise, and of people who asked not to be tracked,
+    // off limits. A bot is what its user agent says, an automated browser, or
+    // one visiting from a hosting provider's address.
+    let traffic = enrich::refine(enrich::classify(&ctx.user_agent), &enrich::Signals {
+        hosting: app.hosting.as_ref().and_then(|h| h.reason(&ctx.ip)),
+        webdriver: chunk.wd == 1,
+        screen: "",
+    });
+    if !traffic.is_human() || (app.cfg.ingest.respect_dnt && ctx.dnt) {
+        Metrics::inc(&app.metrics.replay_bot_skipped);
         return Json(json!({"skipped": true})).into_response();
     }
 

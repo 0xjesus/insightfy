@@ -36,6 +36,7 @@ visit_timeout_secs = 1800
 trust_proxy_headers = true   # false when exposed without a reverse proxy
 rate_limit_per_minute = 3000 # events one address may send per minute; 0 = no limit
 # geo_db = "./geo/city.mmdb" # GeoIP database (.mmdb or .igeo) for country, region, city
+# datacenters = "./geo/datacenters.txt" # hosting/cloud ranges (deploy/bots/insightfy-datacenters): browsers there are `suspicious` and never recorded
 drop_bots = false            # false = store bots labelled; true = discard
 respect_dnt = false
 

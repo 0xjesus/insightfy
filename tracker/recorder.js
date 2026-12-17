@@ -15,6 +15,8 @@
   var maxMinutes = Number(attr('max-minutes')) || 30;
 
   if ((domains.length && domains.indexOf(location.hostname) < 0) || w.name === 'insightfy.disabled') return;
+  // An automated browser is never recorded.
+  if (navigator.webdriver === true) return;
   if (attr('do-not-track') === 'true' && navigator.doNotTrack === '1') return;
   // Record this page load, or not, once: `data-sample="20"` records one in five.
   if (!(Math.random() * 100 < sample)) return;
@@ -47,34 +49,58 @@
       .catch(function () {});
   }
 
-  stop = w.rrwebRecord.record({
-    emit: function (event) {
-      events.push(event);
-      if (events.length >= MAX_EVENTS) flush(false);
-    },
-    // What a person types never leaves the page. Text is kept unless
-    // `data-mask-text="true"`; `data-block` hides whole elements.
-    maskAllInputs: true,
-    maskTextSelector: attr('mask-text') === 'true' ? '*' : null,
-    blockSelector: attr('block') || '[data-insightfy-block]',
-    sampling: { mousemove: 50, scroll: 150, media: 800, input: 'last' },
-    recordCanvas: false,
-    collectFonts: false
-  });
+  // Nothing is recorded until a person is there: the first trusted mouse
+  // move, touch, wheel or key. A bot that only loads the page leaves no
+  // recording, and a person's recording starts with what they saw then.
+  var timer = 0, started = false;
+  var GESTURES = ['pointermove', 'pointerdown', 'touchstart', 'wheel', 'keydown'];
 
-  // The snapshot of the page is the heavy part: send it right away, so a
-  // short visit is not lost with it.
-  setTimeout(function () { flush(false); }, 1000);
-  var timer = setInterval(function () { flush(false); }, FLUSH_MS);
+  function start() {
+    if (started) return;
+    started = true;
+    GESTURES.forEach(function (name) { w.removeEventListener(name, onGesture, true); });
+    stop = w.rrwebRecord.record({
+      emit: function (event) {
+        events.push(event);
+        if (events.length >= MAX_EVENTS) flush(false);
+      },
+      // What a person types never leaves the page. Text is kept unless
+      // `data-mask-text="true"`; `data-block` hides whole elements.
+      maskAllInputs: true,
+      maskTextSelector: attr('mask-text') === 'true' ? '*' : null,
+      blockSelector: attr('block') || '[data-insightfy-block]',
+      sampling: { mousemove: 50, scroll: 150, media: 800, input: 'last' },
+      recordCanvas: false,
+      collectFonts: false
+    });
+
+    // The snapshot of the page is the heavy part: send it right away, so a
+    // short visit is not lost with it.
+    setTimeout(function () { flush(false); }, 1000);
+    timer = setInterval(function () { flush(false); }, FLUSH_MS);
+    setTimeout(function () {
+      if (stop) stop();
+      clearInterval(timer);
+      flush(false);
+    }, maxMinutes * 60000);
+  }
+
+  function onGesture(e) { if (e.isTrusted) start(); }
+
   d.addEventListener('visibilitychange', function () { if (d.visibilityState === 'hidden') flush(true); });
   w.addEventListener('pagehide', function () { flush(true); });
-  setTimeout(function () {
-    if (stop) stop();
-    clearInterval(timer);
-    flush(false);
-  }, maxMinutes * 60000);
+  // The tracker may have seen the person already (the click that accepted
+  // the cookie notice loaded this script).
+  if (w.insightfy && typeof w.insightfy.isHuman === 'function' && w.insightfy.isHuman()) start();
+  else GESTURES.forEach(function (name) { w.addEventListener(name, onGesture, { capture: true, passive: true }); });
 
   w.insightfyRecorder = {
-    stop: function () { if (stop) stop(); clearInterval(timer); flush(false); }
+    stop: function () {
+      GESTURES.forEach(function (name) { w.removeEventListener(name, onGesture, true); });
+      started = true;
+      if (stop) stop();
+      clearInterval(timer);
+      flush(false);
+    }
   };
 })(window, document);

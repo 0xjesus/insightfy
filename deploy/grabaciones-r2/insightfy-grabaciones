@@ -10,8 +10,17 @@ El bucket `insightfy-grabaciones` las borra solo a los 732 días (regla de vida 
   recuperar W V       vuelve a meter en ClickHouse la visita V del sitio W desde R2 (para verla en el panel)
   comprobar W V       baja de R2 la visita y compara con lo anotado (no toca nada)
   borrar-visitantes W VIS...   borra de R2 todo lo de esos visitantes (cuentas borradas, derechos ARCO)
-  diario              archivar + recortar + cortos (lo corre el timer)
+  limpiar-bots        marca como sospechosas las visitas que no son de personas y borra sus grabaciones
+                      (ClickHouse y R2), con respaldo de la lista; corre cada hora y antes de archivar
+  diario              limpiar-bots + archivar + recortar + cortos (lo corre el timer)
   estado              resumen
+
+Nunca se graba a un bot (orden de Jesús, 17-dic-2026). El grabador empieza con el primer gesto real y el
+servidor rechaza navegadores automatizados o en centros de datos; `limpiar-bots` quita lo que aun asi entro:
+  - visitas con algun evento que no es de persona (bot, automation, ai_agent, suspicious);
+  - grabaciones cerradas sin un solo gesto humano (mover el raton, tocar, clic): solo cambios de la pagina;
+  - y marca `suspicious` en events: pantallas de navegador sin cabeza (0x0, 800x600, 2000x2000) y visitas
+    de computadora que en toda la visita no movieron el raton ni tocaron una tecla (desde GESTO_DESDE).
 
 Objeto: grabaciones/<website>/<AAAA>/<MM>/<visit>/<hasta_ms>.jsonl.zst, una parte por corrida. Cada parte
 lleva las filas de replay_chunks de esa visita con received_at en (desde, hasta], en JSONEachRow y zstd 19.
@@ -24,10 +33,18 @@ CH = "http://127.0.0.1:3610/"
 RCLONE = ["rclone", "--config", "/etc/insightfy-r2/rclone.conf"]
 BUCKET = "r2:insightfy-grabaciones"
 ESTADO = "/var/lib/insightfy-r2/estado.db"
-CONF = "/etc/insightfy-r2/grabaciones.conf"   # DIAS_CALIENTE=90, EXCLUIR=<website_id,...>, CERRADA_HORAS=6, CORTOS=<website_id>:<días>,...
+CONF = "/etc/insightfy-r2/grabaciones.conf"   # DIAS_CALIENTE=90, EXCLUIR=<website_id,...>, CERRADA_HORAS=6, CORTOS=<website_id>:<días>,..., GESTO_DESDE=<UTC>
+BORRADOS = "/var/lib/insightfy-r2/bots-borrados"   # respaldo de cada visita de bot quitada: jsonl por dia
+
+# Un gesto de persona dentro de una grabacion rrweb: mover el raton o el dedo (source 1 y 6), o un
+# clic, toque o boton del raton (source 2 con type 0-4, 7, 9). El scroll no cuenta: un script lo provoca.
+GESTO = ('''(match(data, '"type":3,"data":\\\\{"source":(1|6)[,}]') OR '''
+         '''match(data, '"type":3,"data":\\\\{"source":2,"type":(0|1|2|3|4|7|9)[,}]'))''')
+NO_PERSONA = "SELECT website_id, visit_id FROM events WHERE traffic_type != 'human'"
+PANTALLAS_SIN_CABEZA = ("0x0", "800x600", "2000x2000")
 
 def conf():
-    c = {"DIAS_CALIENTE": "90", "EXCLUIR": "", "CERRADA_HORAS": "6", "CORTOS": ""}
+    c = {"DIAS_CALIENTE": "90", "EXCLUIR": "", "CERRADA_HORAS": "6", "CORTOS": "", "GESTO_DESDE": ""}
     if os.path.exists(CONF):
         for l in open(CONF):
             l = l.split("#", 1)[0].strip()
@@ -84,7 +101,9 @@ def archivar():
     ult = {(w, v): h for w, v, h in d.execute("SELECT website, visit, max(hasta) FROM partes GROUP BY website, visit")}
     vis = rows(f"""SELECT toString(website_id) w, toString(visit_id) v, toString(any(visitor_id)) visitor,
         toString(min(received_at)) primero, toString(max(received_at)) ultimo, count() n FROM replay_chunks
-        GROUP BY website_id, visit_id HAVING max(received_at) < now() - INTERVAL {int(c['CERRADA_HORAS'])} HOUR""")
+        WHERE (website_id, visit_id) NOT IN ({NO_PERSONA})
+        GROUP BY website_id, visit_id HAVING max(received_at) < now() - INTERVAL {int(c['CERRADA_HORAS'])} HOUR
+        AND max({GESTO}) = 1""")
     hechas = fallas = 0; manifiesto = []
     with tempfile.TemporaryDirectory(dir="/var/lib/insightfy-r2") as tmp:
         pend = []
@@ -209,6 +228,104 @@ def borrar_visitantes(w, visitantes):
     d.commit(); respaldo_estado(d)
     print(f"borrados de R2: {n} objetos de {len(visitantes)} visitante(s)")
 
+def uuids(xs):
+    return ",".join("'" + str(x) + "'" for x in xs)
+
+def por_tandas(xs, n=400):
+    xs = list(xs)
+    for i in range(0, len(xs), n):
+        yield xs[i:i + n]
+
+def rehacer_horas(pares):
+    """Vuelve a sumar events_hourly de esas (sitio, hora) desde events: tras cambiar traffic_type el
+    resumen por hora aun contaria a los bots como personas. Solo horas ya cerradas."""
+    pares = sorted(set(pares))
+    for tanda in por_tandas(pares, 200):
+        lista = ",".join(f"(toUUID('{w}'), toDateTime('{h}', 'UTC'))" for w, h in tanda)
+        ch(f"ALTER TABLE events_hourly DELETE WHERE (website_id, hour) IN ({lista}) SETTINGS mutations_sync=1", data=b"")
+        ch(f"""INSERT INTO events_hourly SELECT website_id, toStartOfHour(ts) AS hour, kind, traffic_type, hostname, path,
+            count() AS events, uniqState(visitor_id) AS visitors, uniqState(visit_id) AS visits, sum(toUInt64(active_ms)) AS active_ms
+            FROM events WHERE (website_id, toStartOfHour(ts)) IN ({lista})
+            GROUP BY website_id, hour, kind, traffic_type, hostname, path""", data=b"")
+
+def marcar(condicion, motivo):
+    """Marca `suspicious` los eventos de persona que cumplen la condicion y rehace sus horas."""
+    base = f"traffic_type = 'human' AND ({condicion})"
+    n = int(rows(f"SELECT count() c FROM events WHERE {base}")[0]["c"])
+    if not n:
+        return 0
+    horas = [(x["w"], x["h"]) for x in rows(f"""SELECT DISTINCT toString(website_id) w, toString(toStartOfHour(ts)) h
+        FROM events WHERE {base} AND ts < toStartOfHour(now()) - INTERVAL 1 HOUR""")]
+    ch(f"ALTER TABLE events UPDATE traffic_type = 'suspicious', bot_reason = '{motivo}' WHERE {base} "
+       "SETTINGS mutations_sync=1", data=b"")
+    rehacer_horas(horas)
+    return n
+
+def respaldo_borrado(registros):
+    os.makedirs(BORRADOS, exist_ok=True)
+    with open(os.path.join(BORRADOS, time.strftime("%Y-%m-%d", time.gmtime()) + ".jsonl"), "a") as f:
+        for r in registros:
+            f.write(json.dumps(r, sort_keys=True) + "\n")
+
+def limpiar_bots():
+    c = conf(); d = db(); hoy = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    # 1. Pantallas que ningun aparato tiene (navegadores sin cabeza, escaneres).
+    pantallas = ",".join(f"'{p}'" for p in PANTALLAS_SIN_CABEZA)
+    n_pantalla = marcar(f"source != 'server' AND screen IN ({pantallas})", "headless_screen")
+    # 2. Visitas de computadora sin un solo gesto, ya cerradas, desde que el rastreador manda `g`.
+    #    En celular no: quien solo lee lo de arriba y se va no toca la pagina y si es persona.
+    n_gesto = 0
+    if c["GESTO_DESDE"]:
+        desde = c["GESTO_DESDE"]
+        visitas = [r["v"] for r in rows(f"""SELECT toString(visit_id) v FROM events
+            WHERE source IN ('browser', 'anonymous') AND received_at >= toDateTime64('{desde}', 3, 'UTC')
+            GROUP BY website_id, visit_id
+            HAVING min(received_at) >= toDateTime64('{desde}', 3, 'UTC')
+               AND max(received_at) < now() - INTERVAL 2 HOUR
+               AND countIf(traffic_type != 'human') = 0 AND max(gesture) = 0
+               AND anyIf(device, device != '') IN ('desktop', 'laptop')""")]
+        for tanda in por_tandas(visitas):
+            n_gesto += marcar(f"visit_id IN ({uuids(tanda)})", "no_gesture")
+    # 3. Grabaciones de lo que no es persona: por sus eventos, o porque en toda la grabacion nadie
+    #    movio el raton ni toco la pantalla.
+    malas = {}
+    for r in rows(f"""SELECT toString(website_id) w, toString(visit_id) v, count() n FROM replay_chunks
+            WHERE (website_id, visit_id) IN ({NO_PERSONA}) GROUP BY website_id, visit_id"""):
+        malas[(r["w"], r["v"])] = {"motivo": "no_persona", "filas": int(r["n"])}
+    for r in rows(f"""SELECT toString(website_id) w, toString(visit_id) v, count() n FROM replay_chunks
+            GROUP BY website_id, visit_id
+            HAVING max(received_at) < now() - INTERVAL 30 MINUTE AND max({GESTO}) = 0"""):
+        malas.setdefault((r["w"], r["v"]), {"motivo": "sin_gesto", "filas": int(r["n"])})
+    # Lo que ya solo esta en R2 (recortado de ClickHouse): por sus eventos.
+    solo_r2 = [v for (v,) in d.execute("SELECT DISTINCT visit FROM partes WHERE recortado IS NOT NULL")]
+    for tanda in por_tandas(solo_r2):
+        for r in rows(f"""SELECT DISTINCT toString(website_id) w, toString(visit_id) v FROM events
+                WHERE traffic_type != 'human' AND visit_id IN ({uuids(tanda)})"""):
+            malas.setdefault((r["w"], r["v"]), {"motivo": "no_persona", "filas": 0})
+    registros = []
+    for (w, v), info in malas.items():
+        partes = [cl for (cl,) in d.execute("SELECT clave FROM partes WHERE website=? AND visit=?", (w, v))]
+        registros.append({"website": w, "visit": v, "borrado": hoy, "r2": partes, **info})
+    respaldo_borrado(registros)   # primero la lista, luego el borrado
+    for tanda in por_tandas([v for _, v in malas]):
+        ch(f"ALTER TABLE replay_chunks DELETE WHERE visit_id IN ({uuids(tanda)}) SETTINGS mutations_sync=1", data=b"")
+    n_r2 = 0
+    for r in registros:
+        for clave in r["r2"]:
+            try:
+                rc("deletefile", f"{BUCKET}/{clave}")
+            except subprocess.CalledProcessError:
+                print(f"no se pudo borrar {clave} de R2; se reintenta en la proxima corrida")
+                continue
+            d.execute("DELETE FROM partes WHERE clave=?", (clave,)); n_r2 += 1
+    d.commit()
+    if n_r2:
+        respaldo_estado(d)
+    sin_gesto = sum(1 for r in registros if r["motivo"] == "sin_gesto")
+    print(f"{hoy} limpiar-bots: marcados {n_pantalla} eventos por pantalla sin cabeza y {n_gesto} por visita sin gesto; "
+          f"borradas {len(malas)} grabaciones ({len(malas) - sin_gesto} de no personas, {sin_gesto} sin gesto), "
+          f"{n_r2} objetos de R2")
+
 def estado():
     for r in db().execute("""SELECT website, count(DISTINCT visit), sum(filas), sum(bytes_crudos)/1048576.0,
             sum(bytes_zst)/1048576.0, sum(recortado IS NOT NULL) FROM partes GROUP BY website"""):
@@ -224,7 +341,8 @@ if __name__ == "__main__":
     elif cmd == "recortar": recortar()
     elif cmd == "cortos": cortos()
     elif cmd == "diario":
-        ok = archivar(); recortar(); cortos(); sys.exit(0 if ok else 1)
+        limpiar_bots(); ok = archivar(); recortar(); cortos(); sys.exit(0 if ok else 1)
+    elif cmd == "limpiar-bots": limpiar_bots()
     elif cmd == "recuperar": recuperar(a[1], a[2])
     elif cmd == "comprobar": comprobar(a[1], a[2])
     elif cmd == "borrar-visitantes": borrar_visitantes(a[1], a[2:])

@@ -1,6 +1,6 @@
 //! Session recordings: chunks in, the same events out, in order.
 
-use crate::harness::{Stack, CHROME_WIN, GOOGLEBOT, SHOP, SITE};
+use crate::harness::{Opts, Stack, CHROME_WIN, GOOGLEBOT, SHOP, SITE};
 use serde_json::{json, Value};
 use std::{io::Write, time::Duration};
 
@@ -127,4 +127,63 @@ async fn a_chunk_that_cannot_be_played_is_refused() {
 
     stack.wait_count("replay_chunks", "1", 1, SOON).await;
     assert_eq!(stack.row("SELECT events, has_snapshot FROM {db}.replay_chunks").await, json!({"events": 5000, "has_snapshot": 0}));
+}
+
+#[tokio::test]
+#[ignore = "needs ClickHouse: scripts/e2e.sh"]
+async fn a_browser_that_is_not_a_person_is_labelled_and_never_recorded() {
+    // 192.0.2.0/24 plays a cloud provider's range.
+    let ranges = std::env::temp_dir().join(format!("insightfy-e2e-dc-{}.txt", std::process::id()));
+    std::fs::write(&ranges, "# test\n192.0.2.0/24 testcloud\n").expect("range list");
+    let stack = Stack::start_with(Opts { ingest: format!("datacenters = \"{}\"", ranges.display()), ..Opts::default() }).await;
+    let t = now_ms();
+    let snapshot = |t: i64| vec![
+        json!({"type": 4, "timestamp": t, "data": {"href": "https://shop.example.com/", "width": 1920, "height": 1080}}),
+        json!({"type": 2, "timestamp": t + 5, "data": {"node": {"type": 0, "childNodes": []}, "initialOffset": {"left": 0, "top": 0}}}),
+        json!({"type": 3, "timestamp": t + 50, "data": {"source": 1, "positions": [{"x": 3, "y": 4, "id": 1, "timeOffset": 0}]}}),
+    ];
+    let page = |screen: &str, extra: Value| {
+        let mut b = json!({"website": SITE, "screen": screen, "events": [{"kind": "pageview", "url": "https://shop.example.com/"}]});
+        b.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        b
+    };
+
+    // An ordinary Chrome, from a cloud address: suspicious, and its recording is refused.
+    let (status, cloud) = stack.browser("/v1/events", "192.0.2.10", CHROME_WIN, &page("1920x1080", json!({"g": 1}))).await;
+    assert_eq!(status, 200, "{cloud}");
+    let (status, reply) = stack.browser("/v1/replay", "192.0.2.10", CHROME_WIN, &json!({"website": SITE, "url": "/", "visit_token": cloud["visit_token"], "events": snapshot(t)})).await;
+    assert_eq!((status, &reply), (200, &json!({"skipped": true})));
+    // An automated browser that says so.
+    let (status, reply) = stack.browser("/v1/events", "198.51.100.20", CHROME_WIN, &page("1920x1080", json!({"wd": 1}))).await;
+    assert_eq!(status, 200, "{reply}");
+    let (status, reply) = stack.browser("/v1/replay", "198.51.100.20", CHROME_WIN, &json!({"website": SITE, "url": "/", "wd": 1, "events": snapshot(t)})).await;
+    assert_eq!((status, &reply), (200, &json!({"skipped": true})));
+    // A screen no device has. Its recording arrives, but the visit is not a person's.
+    let (status, odd) = stack.browser("/v1/events", "198.51.100.21", CHROME_WIN, &page("2000x2000", json!({"g": 1}))).await;
+    assert_eq!(status, 200, "{odd}");
+    let (status, reply) = stack.browser("/v1/replay", "198.51.100.21", CHROME_WIN, &json!({"website": SITE, "url": "/", "visit_token": odd["visit_token"], "events": snapshot(t)})).await;
+    assert_eq!(status, 200, "{reply}");
+    // A person: home address, real screen, a gesture.
+    let (status, person) = stack.browser("/v1/events", "198.51.100.30", CHROME_WIN, &page("1920x1080", json!({"g": 1}))).await;
+    assert_eq!(status, 200, "{person}");
+    let (status, reply) = stack.browser("/v1/replay", "198.51.100.30", CHROME_WIN, &json!({"website": SITE, "url": "/", "visit_token": person["visit_token"], "events": snapshot(t)})).await;
+    assert_eq!((status, reply["stored"].as_u64()), (200, Some(3)), "{reply}");
+
+    stack.wait_count("events", "1", 4, SOON).await;
+    stack.wait_count("replay_chunks", "1", 2, SOON).await;
+    assert_eq!(
+        stack.row("SELECT groupArray(r) AS reasons FROM (SELECT bot_reason AS r FROM {db}.events WHERE traffic_type = 'suspicious' ORDER BY r)").await,
+        json!({"reasons": ["datacenter:testcloud", "headless_screen", "webdriver"]})
+    );
+    assert_eq!(stack.count("events", "traffic_type = 'human' AND gesture = 1").await, 1);
+    assert_eq!(stack.metric("insightfy_replay_bot_skipped_total").await, 2);
+    // Reports count the person only; the recordings list shows only the person.
+    let scope = json!({"website": SITE, "from": "2020-01-01", "to": "2100-01-01"});
+    let mut q = scope.clone();
+    q["metrics"] = json!(["visits"]);
+    assert_eq!(stack.read("/v1/query", &q).await["rows"][0]["visits"], 1);
+    let list = stack.read("/v1/reports/replays", &scope).await;
+    let visits: Vec<&Value> = list["rows"].as_array().expect("rows").iter().map(|r| &r["visit"]).collect();
+    assert_eq!(visits, vec![&person["visit"]], "{list}");
+    let _ = std::fs::remove_file(&ranges);
 }

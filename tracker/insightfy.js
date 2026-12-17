@@ -24,6 +24,19 @@
   var FLUSH_MS = 2000, MAX_QUEUE = 40;
   var queue = [], timer = 0, person = '', visitToken = '';
 
+  // ── is someone there ────────────────────────────────────────────────────
+  // An automated browser says so in navigator.webdriver. A person moves the
+  // mouse, touches, turns the wheel or types; those events are trusted only
+  // when the browser itself made them, never when a script did.
+  var webdriver = navigator.webdriver === true, human = false;
+  var GESTURES = ['pointermove', 'pointerdown', 'touchstart', 'wheel', 'keydown'];
+  function gesture(e) {
+    if (!e.isTrusted || human) return;
+    human = true;
+    GESTURES.forEach(function (name) { w.removeEventListener(name, gesture, true); });
+  }
+  GESTURES.forEach(function (name) { w.addEventListener(name, gesture, { capture: true, passive: true }); });
+
   function currentUrl() { return location.pathname + location.search; }
 
   // ── sending ─────────────────────────────────────────────────────────────
@@ -42,6 +55,8 @@
       anonymous: anonymous || undefined,
       visit_token: visitToken,
       sent_at: Date.now(),
+      g: human ? 1 : undefined,
+      wd: webdriver ? 1 : undefined,
       events: queue.splice(0)
     });
     // A string body is sent as text/plain: no CORS preflight.
@@ -351,7 +366,9 @@
     pageview: function () { lastUrl = ''; pageview(); },
     flush: function () { flush(false); },
     disable: function () { disabled = true; queue = []; },
-    enable: function () { disabled = false; }
+    enable: function () { disabled = false; },
+    // Whether a person has touched the page yet (the recorder waits for it).
+    isHuman: function () { return human && !webdriver; }
   };
   w.insightfy = api;
   // `data-expose-as="name"` also publishes track/identify as window[name],

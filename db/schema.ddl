@@ -50,8 +50,10 @@ CREATE TABLE IF NOT EXISTS {db}.events
     country         LowCardinality(String),
     region          LowCardinality(String),
     city            String,
-    -- human | bot | ai_agent | automation. Bots are kept and labelled, with
-    -- the rule that matched, instead of being dropped without a trace.
+    -- human | bot | ai_agent | automation | suspicious. Bots are kept and
+    -- labelled, with the rule that matched, instead of being dropped without
+    -- a trace. `suspicious`: a person's user agent with a machine's signals
+    -- (webdriver, a hosting provider's address, a headless screen, no gesture).
     traffic_type    LowCardinality(String),
     bot_reason      LowCardinality(String),
     -- Click detail (click, rage_click, dead_click)
@@ -99,6 +101,12 @@ ALTER TABLE {db}.events ADD COLUMN IF NOT EXISTS view_h Int32 AFTER view_w
 ;;
 
 ALTER TABLE {db}.events ADD COLUMN IF NOT EXISTS fragment String AFTER query
+;;
+
+-- 1 once the page saw a trusted pointer, touch, wheel or key event before the
+-- event left: someone was there. A desktop visit that never moves the mouse
+-- is labelled `suspicious` afterwards (see deploy/grabaciones-r2).
+ALTER TABLE {db}.events ADD COLUMN IF NOT EXISTS gesture UInt8 AFTER bot_reason
 ;;
 
 -- Everything that was rejected, with the stage and the reason. Nothing is

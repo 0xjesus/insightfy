@@ -1,0 +1,10 @@
+[Unit]
+Description=Insightfy: rehace la lista de rangos de nubes y hosting (ingest.datacenters) y reinicia si cambio
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c '/usr/local/sbin/insightfy-datacenters /opt/insightfy/geo/datacenters.txt | tee /dev/stderr | grep -qx cambio && systemctl restart insightfy || true'
+StandardOutput=append:/var/log/insightfy-bots.log
+StandardError=append:/var/log/insightfy-bots.log

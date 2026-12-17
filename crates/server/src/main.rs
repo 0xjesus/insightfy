@@ -8,6 +8,7 @@ mod clock;
 mod config;
 mod enrich;
 mod geo;
+mod hosting;
 mod admin;
 mod ingest;
 mod limit;
@@ -305,11 +306,21 @@ async fn run() -> Result<(), String> {
         None => None,
     };
 
+    let hosting = match &cfg.ingest.datacenters {
+        Some(path) => {
+            let hosting = hosting::Hosting::open(path)?;
+            tracing::info!(file = %path.display(), ranges = hosting.ranges(), "hosting ranges loaded");
+            Some(hosting)
+        }
+        None => None,
+    };
+
     let app = Arc::new(App {
         registry: registry::Registry::new(&cfg),
         sessions: session::Sessions::new(&cfg.secret, cfg.ingest.visit_timeout_secs),
         limiter: limit::RateLimiter::new(cfg.ingest.rate_limit_per_minute),
         geo,
+        hosting,
         clients: enrich::ClientCache::new(),
         read_gate: tokio::sync::Semaphore::new(cfg.clickhouse.max_concurrent_queries.max(1)),
         writer,

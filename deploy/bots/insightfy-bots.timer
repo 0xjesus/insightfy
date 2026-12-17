@@ -1,0 +1,9 @@
+[Unit]
+Description=Limpieza de bots de Insightfy, cada hora
+
+[Timer]
+OnCalendar=*-*-* *:17:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target

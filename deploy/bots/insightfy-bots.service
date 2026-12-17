@@ -1,0 +1,13 @@
+[Unit]
+Description=Insightfy: marca como sospechoso lo que no es persona y borra grabaciones de bots (ClickHouse y R2)
+After=docker.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+# El mismo candado que el archivo diario: nunca corren a la vez.
+ExecStart=/usr/bin/flock /var/lib/insightfy-r2/candado /usr/local/sbin/insightfy-grabaciones limpiar-bots
+Nice=10
+IOSchedulingClass=idle
+StandardOutput=append:/var/log/insightfy-bots.log
+StandardError=append:/var/log/insightfy-bots.log

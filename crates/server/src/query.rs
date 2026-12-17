@@ -735,7 +735,8 @@ pub struct ReplaysReq {
 /// about the visitor's device from its events. `pages` are the pages of the
 /// visit in the order they were seen (up to 20, without immediate repeats);
 /// when the visit has no pageview events, the pages the recorder saw, in no
-/// particular order.
+/// particular order. A visit any of whose events came from a bot or a
+/// suspicious browser is left out: it is not a person.
 pub async fn replays(State(app): State<Arc<App>>, headers: HeaderMap, Json(req): Json<ReplaysReq>) -> Response {
     if !authorised(&app, &headers) {
         return deny();
@@ -758,8 +759,8 @@ pub async fn replays(State(app): State<Arc<App>>, headers: HeaderMap, Json(req):
          WHERE website_id = {site} AND received_at >= {from} AND received_at < {to} GROUP BY visit_id) AS r \
          LEFT JOIN (SELECT visit_id, any(browser) AS browser, any(os) AS os, any(device) AS device, any(country) AS country, anyIf(city, city != '') AS city, \
          arraySlice(arrayCompact(arrayMap(x -> x.2, arraySort(groupArrayIf(500)((ts, path), kind = 'pageview')))), 1, 20) AS visited, \
-         countIf(kind = 'pageview') AS pageviews FROM {db}.events WHERE website_id = {site} AND ts >= {from} - INTERVAL 1 DAY AND ts < {to} + INTERVAL 1 DAY \
-         GROUP BY visit_id) AS e ON e.visit_id = r.visit_id ORDER BY r.started DESC LIMIT {}",
+         countIf(kind = 'pageview') AS pageviews, countIf(traffic_type != 'human') AS machine FROM {db}.events WHERE website_id = {site} AND ts >= {from} - INTERVAL 1 DAY AND ts < {to} + INTERVAL 1 DAY \
+         GROUP BY visit_id) AS e ON e.visit_id = r.visit_id WHERE e.machine = 0 ORDER BY r.started DESC LIMIT {}",
         req.limit.unwrap_or(100).clamp(1, 1000)
     );
     match run(&app, sql, p.0).await {

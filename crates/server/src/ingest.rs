@@ -40,6 +40,7 @@ pub struct App {
     pub sessions: Sessions,
     pub limiter: crate::limit::RateLimiter,
     pub geo: Option<crate::geo::Geo>,
+    pub hosting: Option<crate::hosting::Hosting>,
     pub clients: enrich::ClientCache,
     pub writer: Writer,
     pub metrics: Arc<Metrics>,
@@ -116,6 +117,11 @@ pub struct Input {
     /// Counted without the person's consent: no person id, the address cut
     /// to its network, a visitor hash that changes every day.
     pub anonymous: bool,
+    /// The browser says it is driven by automation (`navigator.webdriver`).
+    pub webdriver: bool,
+    /// A trusted pointer, touch, wheel or key event happened on the page
+    /// before this event was sent: someone is there.
+    pub gesture: bool,
 }
 
 pub struct Reject {
@@ -273,6 +279,8 @@ struct EventRow<'a> {
     traffic_type: &'static str,
     #[serde(skip_serializing_if = "empty")]
     bot_reason: &'static str,
+    #[serde(skip_serializing_if = "zero_u8")]
+    gesture: u8,
     #[serde(skip_serializing_if = "empty")]
     el_tag: &'a str,
     #[serde(skip_serializing_if = "empty")]
@@ -534,6 +542,17 @@ pub fn process(app: &App, ctx: &Ctx, inp: Input, slot: &mut Slot) -> Result<Outc
     let ip = if anonymous { network.as_str() } else { ip };
     let user_agent = inp.user_agent.as_deref().filter(|_| ctx.authed).unwrap_or(&ctx.user_agent);
     let (traffic, client) = app.clients.get(user_agent, &inp.screen);
+    // A backend with a key speaks for its visitors from its own server: only
+    // what a browser sends itself is checked against hosting ranges.
+    let traffic = if ctx.authed {
+        traffic
+    } else {
+        enrich::refine(traffic, &enrich::Signals {
+            hosting: app.hosting.as_ref().and_then(|h| h.reason(&ctx.ip)),
+            webdriver: inp.webdriver,
+            screen: &inp.screen,
+        })
+    };
     if !traffic.is_human() {
         Metrics::inc(&app.metrics.events_bot);
         if app.cfg.ingest.drop_bots {
@@ -618,6 +637,7 @@ pub fn process(app: &App, ctx: &Ctx, inp: Input, slot: &mut Slot) -> Result<Outc
         city: clip(city, 100),
         traffic_type: traffic.kind,
         bot_reason: traffic.reason,
+        gesture: u8::from(inp.gesture),
         el_tag: clip(&inp.el.tag, 20),
         el_text: clip(&inp.el.text, 200),
         el_selector: clip(&inp.el.selector, 500),
@@ -911,6 +931,12 @@ struct Batch {
     /// The `visit_token` of the previous response, to continue that visit.
     #[serde(default)]
     visit_token: String,
+    /// 1 when `navigator.webdriver` is set: the browser is automated.
+    #[serde(default)]
+    wd: u8,
+    /// 1 once a trusted gesture (pointer, touch, wheel, key) happened.
+    #[serde(default)]
+    g: u8,
     /// Kept as raw text and parsed one by one, so a malformed event is
     /// rejected (and stored as it arrived) without taking the batch with it.
     events: Vec<Box<RawValue>>,
@@ -1019,6 +1045,8 @@ pub async fn events_native(
                     anonymous_id: batch.anonymous_id.clone(),
                     visit_token: batch.visit_token.clone(),
                     anonymous: batch.anonymous,
+                    webdriver: batch.wd == 1,
+                    gesture: batch.g == 1,
                     ts_ms: server_time(ev.ts, batch.sent_at, ctx.now_ms, ctx.authed),
                     props: ev.props,
                     el: ev.el.unwrap_or_default(),

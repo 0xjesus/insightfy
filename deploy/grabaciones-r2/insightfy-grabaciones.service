@@ -5,7 +5,7 @@ Wants=network-online.target
 
 [Service]
 Type=oneshot
-ExecStart=/usr/local/sbin/insightfy-grabaciones diario
+ExecStart=/usr/bin/flock /var/lib/insightfy-r2/candado /usr/local/sbin/insightfy-grabaciones diario
 Nice=10
 IOSchedulingClass=idle
 StandardOutput=append:/var/log/insightfy-grabaciones.log

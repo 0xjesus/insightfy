@@ -10,6 +10,8 @@ pub struct Metrics {
     pub events_rejected: AtomicU64,
     pub events_bot: AtomicU64,
     pub events_dropped_bot: AtomicU64,
+    /// Recording chunks refused because the browser is a bot or automated.
+    pub replay_bot_skipped: AtomicU64,
     pub queue_full: AtomicU64,
     pub rate_limited: AtomicU64,
     pub rows_written: AtomicU64,
@@ -32,12 +34,13 @@ impl Metrics {
     }
 
     pub fn render(&self, queue_depth: usize, queue_bytes: usize, live_visits: usize) -> String {
-        let rows: [(&str, &str, u64); 17] = [
+        let rows: [(&str, &str, u64); 18] = [
             ("insightfy_requests_total", "counter", self.requests.load(Relaxed)),
             ("insightfy_events_accepted_total", "counter", self.events_accepted.load(Relaxed)),
             ("insightfy_events_rejected_total", "counter", self.events_rejected.load(Relaxed)),
             ("insightfy_events_bot_total", "counter", self.events_bot.load(Relaxed)),
             ("insightfy_events_dropped_bot_total", "counter", self.events_dropped_bot.load(Relaxed)),
+            ("insightfy_replay_bot_skipped_total", "counter", self.replay_bot_skipped.load(Relaxed)),
             ("insightfy_queue_full_total", "counter", self.queue_full.load(Relaxed)),
             ("insightfy_rate_limited_total", "counter", self.rate_limited.load(Relaxed)),
             ("insightfy_rows_written_total", "counter", self.rows_written.load(Relaxed)),

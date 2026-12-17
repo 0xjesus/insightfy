@@ -1,0 +1,10 @@
+[Unit]
+Description=Lista de rangos de nubes para Insightfy, cada semana
+
+[Timer]
+OnCalendar=Sun *-*-* 09:20:00 UTC
+Persistent=true
+RandomizedDelaySec=600
+
+[Install]
+WantedBy=timers.target

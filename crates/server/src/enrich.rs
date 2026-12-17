@@ -10,7 +10,7 @@ use std::sync::LazyLock;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Traffic {
-    /// human | ai_agent | automation | bot
+    /// human | ai_agent | automation | bot | suspicious
     pub kind: &'static str,
     /// The rule that matched, empty for humans. Stored with the event so a
     /// dropped or labelled request can always be explained.
@@ -100,6 +100,40 @@ pub fn classify(user_agent: &str) -> Traffic {
         }
         None => Traffic::HUMAN,
     }
+}
+
+/// Screens no person has: what headless browsers and screenshot services
+/// report. 800x600 is headless Chrome's default; 2000x2000 is a scanner
+/// that also claims to be an iPhone.
+const HEADLESS_SCREENS: &[&str] = &["0x0", "800x600", "2000x2000"];
+
+/// What a browser shows beyond its user agent.
+pub struct Signals<'a> {
+    /// `datacenter:<provider>` when the address belongs to a hosting provider.
+    pub hosting: Option<&'static str>,
+    /// `navigator.webdriver` was set.
+    pub webdriver: bool,
+    pub screen: &'a str,
+}
+
+/// A user agent that looks like a person can still be a machine: an
+/// automated browser, one running in a data center, or one with a screen
+/// no device has. Those are `suspicious`, with the signal that gave them
+/// away, and are left out of every report like bots.
+pub fn refine(t: Traffic, s: &Signals) -> Traffic {
+    if !t.is_human() {
+        return t;
+    }
+    if s.webdriver {
+        return Traffic { kind: "suspicious", reason: "webdriver" };
+    }
+    if let Some(reason) = s.hosting {
+        return Traffic { kind: "suspicious", reason };
+    }
+    if HEADLESS_SCREENS.contains(&s.screen.trim()) {
+        return Traffic { kind: "suspicious", reason: "headless_screen" };
+    }
+    t
 }
 
 // ───────────────────────────── user agent ─────────────────────────────
@@ -334,6 +368,19 @@ mod tests {
         for ua in [CHROME_WIN, SAFARI_IOS, INSTAGRAM] {
             assert_eq!(classify(ua), Traffic::HUMAN, "{ua}");
         }
+    }
+
+    #[test]
+    fn a_person_like_browser_is_suspicious_when_its_signals_say_otherwise() {
+        let base = |hosting, webdriver, screen| refine(Traffic::HUMAN, &Signals { hosting, webdriver, screen });
+        assert_eq!(base(None, false, "393x873"), Traffic::HUMAN);
+        assert_eq!(base(None, true, "1920x1080"), Traffic { kind: "suspicious", reason: "webdriver" });
+        assert_eq!(base(Some("datacenter:aws"), false, "1920x1080"), Traffic { kind: "suspicious", reason: "datacenter:aws" });
+        assert_eq!(base(None, false, "800x600"), Traffic { kind: "suspicious", reason: "headless_screen" });
+        assert_eq!(base(None, false, "2000x2000"), Traffic { kind: "suspicious", reason: "headless_screen" });
+        // A known bot keeps its own label.
+        let bot = Traffic { kind: "bot", reason: "googlebot" };
+        assert_eq!(refine(bot, &Signals { hosting: Some("datacenter:gcp"), webdriver: false, screen: "" }), bot);
     }
 
     #[test]

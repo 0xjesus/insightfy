@@ -92,6 +92,11 @@ pub struct Ingest {
     /// come from it (unless a proxy header already says the country).
     #[serde(default)]
     pub geo_db: Option<PathBuf>,
+    /// Address ranges of hosting providers and clouds (`<cidr> <provider>`
+    /// per line). A browser visiting from one is labelled `suspicious`, and
+    /// its session is never recorded.
+    #[serde(default)]
+    pub datacenters: Option<PathBuf>,
     /// Discard bot traffic instead of storing it labelled.
     #[serde(default)]
     pub drop_bots: bool,
@@ -114,6 +119,7 @@ impl Default for Ingest {
             trust_proxy_headers: true,
             rate_limit_per_minute: d_rate(),
             geo_db: None,
+            datacenters: None,
             drop_bots: false,
             respect_dnt: false,
         }
@@ -172,6 +178,7 @@ impl Config {
         }
 
         if let Some(v) = env("INSIGHTFY_GEO_DB") { cfg.ingest.geo_db = Some(PathBuf::from(v)); }
+        if let Some(v) = env("INSIGHTFY_DATACENTERS") { cfg.ingest.datacenters = Some(PathBuf::from(v)); }
         if let Some(v) = env("INSIGHTFY_SPOOL_DIR") { cfg.ingest.spool_dir = PathBuf::from(v); }
         if let Some(v) = env("INSIGHTFY_ADMIN_KEYS") {
             cfg.admin_keys = v.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
