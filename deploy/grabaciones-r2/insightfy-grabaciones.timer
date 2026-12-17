@@ -1,0 +1,10 @@
+[Unit]
+Description=Archivo diario de grabaciones de Insightfy en R2 (02:40 hora de Mexico)
+
+[Timer]
+OnCalendar=*-*-* 08:40:00 UTC
+Persistent=true
+RandomizedDelaySec=300
+
+[Install]
+WantedBy=timers.target

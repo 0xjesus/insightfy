@@ -1,0 +1,212 @@
+#!/usr/bin/env python3
+"""Grabaciones de Insightfy en R2: archivar, recortar ClickHouse, recuperar y borrar.
+
+Orden de Jesús (17-dic-2026): las grabaciones se guardan comprimidas en R2 al menos 2 años.
+El bucket `insightfy-grabaciones` las borra solo a los 732 días (regla de vida del bucket).
+
+  archivar            sube a R2 lo que aún no está, por visita cerrada; verifica byte a byte y lo anota
+  recortar            borra de ClickHouse lo archivado y comprobado con más de DIAS_CALIENTE días
+  recuperar W V       vuelve a meter en ClickHouse la visita V del sitio W desde R2 (para verla en el panel)
+  comprobar W V       baja de R2 la visita y compara con lo anotado (no toca nada)
+  borrar-visitantes W VIS...   borra de R2 todo lo de esos visitantes (cuentas borradas, derechos ARCO)
+  estado              resumen
+
+Objeto: grabaciones/<website>/<AAAA>/<MM>/<visit>/<hasta_ms>.jsonl.zst, una parte por corrida. Cada parte
+lleva las filas de replay_chunks de esa visita con received_at en (desde, hasta], en JSONEachRow y zstd 19.
+Estado local: /var/lib/insightfy-r2/estado.db (sqlite); copia en R2 en estado/estado.db tras cada corrida.
+"""
+import base64, hashlib, json, os, sqlite3, subprocess, sys, tempfile, time, urllib.parse, urllib.request
+from compression import zstd
+
+CH = "http://127.0.0.1:3610/"
+RCLONE = ["rclone", "--config", "/etc/insightfy-r2/rclone.conf"]
+BUCKET = "r2:insightfy-grabaciones"
+ESTADO = "/var/lib/insightfy-r2/estado.db"
+CONF = "/etc/insightfy-r2/grabaciones.conf"   # DIAS_CALIENTE=90, EXCLUIR=<website_id,...>, CERRADA_HORAS=6
+
+def conf():
+    c = {"DIAS_CALIENTE": "90", "EXCLUIR": "", "CERRADA_HORAS": "6"}
+    if os.path.exists(CONF):
+        for l in open(CONF):
+            l = l.split("#", 1)[0].strip()
+            if "=" in l:
+                k, v = l.split("=", 1); c[k.strip()] = v.strip()
+    c["EXCLUIR"] = [x for x in c["EXCLUIR"].replace(" ", "").split(",") if x]
+    return c
+
+def password():
+    for l in open("/opt/insightfy/.env"):
+        if l.startswith("CLICKHOUSE_PASSWORD="):
+            return l.split("=", 1)[1].strip().strip('"')
+    raise SystemExit("sin CLICKHOUSE_PASSWORD")
+
+PW = password()
+
+def ch(sql, data=None, params=None):
+    q = {"database": "insightfy", **{f"param_{k}": v for k, v in (params or {}).items()}}
+    if data is None:
+        q["query"] = sql
+        req = urllib.request.Request(CH + "?" + urllib.parse.urlencode(q))
+    else:
+        q["query"] = sql
+        req = urllib.request.Request(CH + "?" + urllib.parse.urlencode(q), data=data, method="POST")
+    req.add_header("Authorization", "Basic " + base64.b64encode(f"insightfy:{PW}".encode()).decode())
+    with urllib.request.urlopen(req, timeout=600) as r:
+        return r.read()
+
+def rows(sql, params=None):
+    out = ch(sql + " FORMAT JSONEachRow", params=params).decode()
+    return [json.loads(l) for l in out.splitlines() if l.strip()]
+
+def db():
+    os.makedirs(os.path.dirname(ESTADO), exist_ok=True)
+    d = sqlite3.connect(ESTADO)
+    d.execute("""CREATE TABLE IF NOT EXISTS partes(website TEXT, visit TEXT, visitor TEXT, clave TEXT PRIMARY KEY,
+        desde TEXT, hasta TEXT, filas INTEGER, bytes_crudos INTEGER, bytes_zst INTEGER, sha256 TEXT,
+        archivado TEXT, recortado TEXT)""")
+    d.execute("CREATE INDEX IF NOT EXISTS pv ON partes(website, visit)")
+    return d
+
+CHUNK_SQL = ("SELECT * FROM replay_chunks WHERE website_id = {w:UUID} AND visit_id = {v:UUID} "
+             "AND received_at > {desde:DateTime64(3,'UTC')} AND received_at <= {hasta:DateTime64(3,'UTC')} "
+             "ORDER BY ts_start, received_at "
+             "SETTINGS max_threads = 1, max_block_size = 8, preferred_block_size_bytes = 2097152 FORMAT JSONEachRow")
+
+def rc(*args, inp=None):
+    return subprocess.run(RCLONE + list(args), input=inp, capture_output=True, check=True).stdout
+
+def archivar():
+    c = conf(); d = db(); hoy = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    ult = {(w, v): h for w, v, h in d.execute("SELECT website, visit, max(hasta) FROM partes GROUP BY website, visit")}
+    vis = rows(f"""SELECT toString(website_id) w, toString(visit_id) v, toString(any(visitor_id)) visitor,
+        toString(min(received_at)) primero, toString(max(received_at)) ultimo, count() n FROM replay_chunks
+        GROUP BY website_id, visit_id HAVING max(received_at) < now() - INTERVAL {int(c['CERRADA_HORAS'])} HOUR""")
+    hechas = fallas = 0; manifiesto = []
+    with tempfile.TemporaryDirectory(dir="/var/lib/insightfy-r2") as tmp:
+        pend = []
+        for r in vis:
+            if r["w"] in c["EXCLUIR"]:
+                continue
+            desde = ult.get((r["w"], r["v"]), "1970-01-01 00:00:00.000")
+            if r["ultimo"] <= desde:
+                continue
+            crudo = ch(CHUNK_SQL, params={"w": r["w"], "v": r["v"], "desde": desde, "hasta": r["ultimo"]})
+            n = crudo.count(b"\n")
+            if n == 0:
+                continue
+            zst = zstd.compress(crudo, level=19)
+            hasta_ms = r["ultimo"].replace(" ", "T").replace(":", "").replace("-", "").replace(".", "")
+            anio, mes = r["primero"][:4], r["primero"][5:7]
+            clave = f"grabaciones/{r['w']}/{anio}/{mes}/{r['v']}/{hasta_ms}.jsonl.zst"
+            p = os.path.join(tmp, clave); os.makedirs(os.path.dirname(p), exist_ok=True)
+            open(p, "wb").write(zst)
+            pend.append(dict(website=r["w"], visit=r["v"], visitor=r["visitor"], clave=clave, desde=desde,
+                             hasta=r["ultimo"], filas=n, bytes_crudos=len(crudo), bytes_zst=len(zst),
+                             sha256=hashlib.sha256(crudo).hexdigest()))
+        if pend:
+            subprocess.run(RCLONE + ["copy", os.path.join(tmp, "grabaciones"), BUCKET + "/grabaciones",
+                                     "--transfers", "8", "--s3-no-check-bucket"], check=True, capture_output=True)
+            # Comprobación byte a byte: se baja cada objeto y se compara con lo que se subió.
+            for x in pend:
+                try:
+                    bajado = rc("cat", f"{BUCKET}/{x['clave']}")
+                    ok = bajado == open(os.path.join(tmp, x["clave"]), "rb").read() and \
+                         hashlib.sha256(zstd.decompress(bajado)).hexdigest() == x["sha256"]
+                except subprocess.CalledProcessError:
+                    ok = False
+                if not ok:
+                    fallas += 1; print(f"FALLA al comprobar {x['clave']}"); continue
+                d.execute("INSERT OR REPLACE INTO partes VALUES (:website,:visit,:visitor,:clave,:desde,:hasta,:filas,"
+                          ":bytes_crudos,:bytes_zst,:sha256,:archivado,NULL)", {**x, "archivado": hoy})
+                manifiesto.append({**x, "archivado": hoy}); hechas += 1
+            d.commit()
+    if manifiesto:
+        cuerpo = "".join(json.dumps(m, sort_keys=True) + "\n" for m in manifiesto).encode()
+        rc("rcat", f"{BUCKET}/manifiestos/{hoy[:10]}/{hoy}.jsonl", inp=cuerpo)
+    respaldo_estado(d)
+    print(f"{hoy} archivar: {hechas} partes nuevas comprobadas, {fallas} fallas")
+    return fallas == 0
+
+def respaldo_estado(d):
+    d.commit()
+    with tempfile.NamedTemporaryFile(dir="/var/lib/insightfy-r2", suffix=".db") as t:
+        b = sqlite3.connect(t.name); d.backup(b); b.close()
+        rc("copyto", t.name, f"{BUCKET}/estado/estado.db")
+
+def recortar():
+    """Borra de ClickHouse lo que ya está en R2, comprobado, y tiene más de DIAS_CALIENTE días."""
+    c = conf(); d = db(); dias = int(c["DIAS_CALIENTE"]); hoy = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    viejas = d.execute("""SELECT website, visit, max(hasta), sum(filas) FROM partes WHERE recortado IS NULL
+        GROUP BY website, visit HAVING max(hasta) < datetime('now', ?)""", (f"-{dias} days",)).fetchall()
+    n = 0
+    for w, v, hasta, filas in viejas:
+        en_ch = rows("SELECT count() c FROM replay_chunks WHERE website_id={w:UUID} AND visit_id={v:UUID} "
+                     "AND received_at <= {h:DateTime64(3,'UTC')}", {"w": w, "v": v, "h": hasta})[0]["c"]
+        if int(en_ch) != filas:      # no cuadra con lo archivado: no se borra nada de esta visita
+            print(f"no cuadra {w} {v}: ClickHouse {en_ch}, archivado {filas}"); continue
+        for (clave, sha) in d.execute("SELECT clave, sha256 FROM partes WHERE website=? AND visit=?", (w, v)).fetchall():
+            if hashlib.sha256(zstd.decompress(rc("cat", f"{BUCKET}/{clave}"))).hexdigest() != sha:
+                raise SystemExit(f"R2 no cuadra en {clave}: no se recorta nada más")
+        ch("ALTER TABLE replay_chunks DELETE WHERE website_id={w:UUID} AND visit_id={v:UUID} "
+           "AND received_at <= {h:DateTime64(3,'UTC')} SETTINGS mutations_sync=1", data=b"",
+           params={"w": w, "v": v, "h": hasta})
+        d.execute("UPDATE partes SET recortado=? WHERE website=? AND visit=?", (hoy, w, v)); n += 1
+    d.commit(); respaldo_estado(d)
+    print(f"{hoy} recortar: {n} visitas quitadas de ClickHouse (siguen en R2), ventana {dias} días")
+
+def partes_de(w, v):
+    return db().execute("SELECT clave, sha256, filas FROM partes WHERE website=? AND visit=? ORDER BY hasta", (w, v)).fetchall()
+
+def comprobar(w, v):
+    ps = partes_de(w, v)
+    if not ps:
+        raise SystemExit("esa visita no está archivada")
+    for clave, sha, filas in ps:
+        crudo = zstd.decompress(rc("cat", f"{BUCKET}/{clave}"))
+        print(clave, "OK" if hashlib.sha256(crudo).hexdigest() == sha and crudo.count(b"\n") == filas else "NO CUADRA")
+
+def recuperar(w, v):
+    ps = partes_de(w, v)
+    if not ps:
+        raise SystemExit("esa visita no está archivada")
+    ya = int(rows("SELECT count() c FROM replay_chunks WHERE website_id={w:UUID} AND visit_id={v:UUID}", {"w": w, "v": v})[0]["c"])
+    if ya:
+        raise SystemExit(f"esa visita ya tiene {ya} filas en ClickHouse; no se duplica")
+    for clave, sha, filas in ps:
+        crudo = zstd.decompress(rc("cat", f"{BUCKET}/{clave}"))
+        if hashlib.sha256(crudo).hexdigest() != sha:
+            raise SystemExit(f"{clave} no cuadra con lo anotado")
+        ch("INSERT INTO replay_chunks FORMAT JSONEachRow", data=crudo)
+    db().execute("UPDATE partes SET recortado=NULL WHERE website=? AND visit=?", (w, v)).connection.commit()
+    print(f"recuperada {v}: {sum(p[2] for p in ps)} filas; el archivo sigue en R2")
+
+def borrar_visitantes(w, visitantes):
+    d = db(); n = 0
+    for vis in visitantes:
+        for (clave,) in d.execute("SELECT clave FROM partes WHERE website=? AND visitor=?", (w, vis)).fetchall():
+            rc("deletefile", f"{BUCKET}/{clave}"); n += 1
+        d.execute("DELETE FROM partes WHERE website=? AND visitor=?", (w, vis))
+    d.commit(); respaldo_estado(d)
+    print(f"borrados de R2: {n} objetos de {len(visitantes)} visitante(s)")
+
+def estado():
+    for r in db().execute("""SELECT website, count(DISTINCT visit), sum(filas), sum(bytes_crudos)/1048576.0,
+            sum(bytes_zst)/1048576.0, sum(recortado IS NOT NULL) FROM partes GROUP BY website"""):
+        print("%s visitas=%d filas=%d crudo=%.1fMiB zst=%.1fMiB recortadas=%d" % r)
+
+if __name__ == "__main__":
+    a = sys.argv[1:]
+    if not a:
+        print(__doc__); sys.exit(2)
+    cmd = a[0]
+    if cmd == "archivar":
+        sys.exit(0 if archivar() else 1)
+    elif cmd == "recortar": recortar()
+    elif cmd == "diario":
+        ok = archivar(); recortar(); sys.exit(0 if ok else 1)
+    elif cmd == "recuperar": recuperar(a[1], a[2])
+    elif cmd == "comprobar": comprobar(a[1], a[2])
+    elif cmd == "borrar-visitantes": borrar_visitantes(a[1], a[2:])
+    elif cmd == "estado": estado()
+    else:
+        print(__doc__); sys.exit(2)

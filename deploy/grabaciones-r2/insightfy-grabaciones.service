@@ -1,0 +1,12 @@
+[Unit]
+Description=Insightfy: archiva las grabaciones en R2 (insightfy-grabaciones) y recorta ClickHouse a 90 dias
+After=docker.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/insightfy-grabaciones diario
+Nice=10
+IOSchedulingClass=idle
+StandardOutput=append:/var/log/insightfy-grabaciones.log
+StandardError=append:/var/log/insightfy-grabaciones.log

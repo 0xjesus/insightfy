@@ -152,7 +152,9 @@ CREATE TABLE IF NOT EXISTS {db}.replay_chunks
 ENGINE = MergeTree
 PARTITION BY toYYYYMM(received_at)
 ORDER BY (website_id, visit_id, ts_start)
-TTL toDateTime(received_at) + INTERVAL 30 DAY
+-- No TTL: recordings are kept at least two years. A daily job copies each
+-- visit, compressed, to R2 and only removes from here what R2 already holds
+-- and was checked (deploy/grabaciones-r2).
 ;;
 
 -- Websites and API keys created through the admin API. The ones in the

@@ -82,7 +82,7 @@ Add it next to the tracker. It is separate because it is heavier (81 KB, of whic
 
 Inputs are always masked. The snapshot of the page is sent one second after loading, then changes every five seconds or 200 events, gzipped when the browser supports `CompressionStream`. In one recorded session of 18 seconds on a page with constant animation, 1,688 events were 1.81 MB of JSON, 207 KB gzipped.
 
-Recordings are kept 30 days (the `TTL` of `replay_chunks` in the schema). To play one, give the `events` of `/v1/reports/replay` to rrweb's `Replayer` (`@rrweb/replay`) or to `rrweb-player`. Insightfy does not include a player.
+Recordings have no `TTL`: they are kept at least two years. `deploy/grabaciones-r2/` copies each finished visit, compressed with zstd, to a private R2 bucket every day, checks it byte for byte, and only then trims ClickHouse to the last 90 days; `insightfy-grabaciones recuperar <website> <visit>` puts an older one back so it can be played. To play one, give the `events` of `/v1/reports/replay` to rrweb's `Replayer` (`@rrweb/replay`) or to `rrweb-player`. Insightfy does not include a player.
 
 ## Drawing a heatmap
 
