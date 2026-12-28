@@ -1,0 +1,66 @@
+#!/usr/bin/env python3
+"""Marks as `suspicious` the visits of machines that look like people, for installations
+without the R2 archive (with it, `insightfy-grabaciones limpiar-bots` already does this).
+
+    insightfy-sin-gesto [/opt/insightfy/insightfy.toml]
+
+- headless_screen: a screen no device has.
+- no_gesture: a closed desktop visit where nobody moved the mouse, scrolled, touched or typed.
+  Phones are left alone: a person can read the top of a page and leave without touching it.
+Only visits that started after the tracker began to send `g` (GESTO_DESDE) are judged by gesture.
+Events are never deleted. The hours that changed are summed again once they are closed.
+"""
+import base64, json, os, re, sys, time, urllib.request
+
+TOML = sys.argv[1] if len(sys.argv) > 1 else "/opt/insightfy/insightfy.toml"
+DESDE = os.environ.get("GESTO_DESDE", "")
+if not re.fullmatch(r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d", DESDE):
+    raise SystemExit("falta GESTO_DESDE='AAAA-MM-DD HH:MM:SS' (UTC)")
+t = open(TOML).read()
+sec = re.search(r"^\[clickhouse\]$(.*?)(?=^\[|\Z)", t, re.M | re.S)[1]
+
+def val(k, d=None):
+    m = re.search(rf'^{k}\s*=\s*"(.*)"', sec, re.M)
+    return m[1] if m else d
+
+URL = val("url").rstrip("/") + "/?database=" + val("database", "insightfy")
+AUT = "Basic " + base64.b64encode(f"{val('user', 'insightfy')}:{val('password', '')}".encode()).decode()
+
+def ch(sql):
+    r = urllib.request.Request(URL, data=sql.encode(), headers={"Authorization": AUT})
+    with urllib.request.urlopen(r, timeout=300) as x:
+        return x.read().decode()
+
+def rows(sql):
+    return [json.loads(l) for l in ch(sql + " FORMAT JSONEachRow").splitlines() if l]
+
+def marcar(cond, motivo):
+    base = f"traffic_type = 'human' AND ({cond})"
+    n = int(rows(f"SELECT count() c FROM events WHERE {base}")[0]["c"])
+    if n:
+        ch(f"ALTER TABLE events UPDATE traffic_type = 'suspicious', bot_reason = '{motivo}' WHERE {base} SETTINGS mutations_sync = 1")
+    return n
+
+def rehacer():
+    """Every closed hour whose summary counts more people events than the events themselves: summed again.
+    Comparing (instead of remembering) makes a run cut halfway repair itself on the next one."""
+    limite = time.strftime("%Y-%m-%d %H:00:00", time.gmtime(time.time() - 2 * 3600))
+    h = rows(f"""SELECT toString(w) w, toString(h) h FROM (
+        SELECT website_id w, hour h, sumIf(events, traffic_type = 'human') a, sum(events) ta, 0 b, 0 tb FROM events_hourly WHERE hour < '{limite}' GROUP BY w, h
+        UNION ALL SELECT website_id w, toStartOfHour(ts) h, 0 a, 0 ta, countIf(traffic_type = 'human') b, count() tb FROM events WHERE ts < '{limite}' GROUP BY w, h)
+        GROUP BY w, h HAVING sum(a) != sum(b) OR sum(ta) != sum(tb)""")
+    for i in range(0, len(h), 200):
+        li = ",".join(f"(toUUID('{x['w']}'), toDateTime('{x['h']}', 'UTC'))" for x in h[i:i + 200])
+        ch(f"ALTER TABLE events_hourly DELETE WHERE (website_id, hour) IN ({li}) SETTINGS mutations_sync = 1")
+        ch(f"""INSERT INTO events_hourly SELECT website_id, toStartOfHour(ts) AS hour, kind, traffic_type, hostname, path,
+            count() AS events, uniqState(visitor_id) AS visitors, uniqState(visit_id) AS visits, sum(toUInt64(active_ms)) AS active_ms
+            FROM events WHERE (website_id, toStartOfHour(ts)) IN ({li})
+            GROUP BY website_id, hour, kind, traffic_type, hostname, path SETTINGS insert_deduplicate = 0""")
+    return len(h)
+
+a = marcar("source != 'server' AND screen IN ('0x0', '800x600', '2000x2000')", "headless_screen")
+b = marcar(f"""(website_id, visit_id) IN (SELECT website_id, visit_id FROM events WHERE source IN ('browser', 'anonymous')
+    GROUP BY website_id, visit_id HAVING min(received_at) >= toDateTime64('{DESDE}', 3, 'UTC')
+    AND max(received_at) < now() - INTERVAL 2 HOUR AND countIf(traffic_type != 'human') = 0 AND max(gesture) = 0
+    AND anyIf(device, device != '') IN ('desktop', 'laptop'))""", "no_gesture")
+print(time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), f"pantalla={a} sin_gesto={b} horas={rehacer()}")

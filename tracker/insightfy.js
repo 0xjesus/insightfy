@@ -162,16 +162,20 @@
   }
 
   function describe(el, e) {
+    // A click made by a script (new Event('click')) has no position. The click
+    // counts, without coordinates or page size, so heatmaps leave it out. NaN
+    // would travel as null and the whole event would be refused.
+    var at = isFinite(e.pageX) && isFinite(e.pageY);
     return {
       tag: el.tagName.toLowerCase(),
       text: textOf(el),
       selector: selectorOf(el),
       href: el.href && typeof el.href === 'string' ? el.href.slice(0, 500) : '',
-      x: Math.round(e.pageX),
-      y: Math.round(e.pageY),
+      x: at ? Math.round(e.pageX) : undefined,
+      y: at ? Math.round(e.pageY) : undefined,
       // The page these coordinates belong to, so a heatmap can scale them.
-      w: d.documentElement.scrollWidth,
-      h: Math.max(d.documentElement.scrollHeight, d.body ? d.body.scrollHeight : 0)
+      w: at ? d.documentElement.scrollWidth : undefined,
+      h: at ? Math.max(d.documentElement.scrollHeight, d.body ? d.body.scrollHeight : 0) : undefined
     };
   }
 
