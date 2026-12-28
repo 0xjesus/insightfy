@@ -1,0 +1,11 @@
+[Unit]
+Description=Insightfy: marca como sospechoso lo que no es persona (instalaciones sin archivo en R2)
+After=network-online.target insightfy.service
+
+[Service]
+Type=oneshot
+# Desde cuándo todos los navegadores traen el rastreador que manda `g` (UTC, después de vencer la caché de t.js).
+Environment="GESTO_DESDE=2026-12-29 16:00:00"
+ExecStart=/usr/local/sbin/insightfy-sin-gesto
+Nice=10
+IOSchedulingClass=idle
